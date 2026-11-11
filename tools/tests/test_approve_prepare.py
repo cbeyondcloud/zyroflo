@@ -17,6 +17,7 @@ added to `record` and not to `prepare` fails here.
 """
 from __future__ import annotations
 
+import ast
 import base64
 import hashlib
 import json
@@ -296,7 +297,9 @@ def test_apply_signed_appends_the_decision_as_record_would(repo, key, monkeypatc
     # A human edit before the decision: the line must pin the edited bytes and the
     # capture must re-pin them, or `--verify` would call the approval void.
     (L.run_dir(repo, rid) / "design.md").write_text("improved\n", encoding="utf-8")
-    entry = _decide(A.prepare(repo, rid, "G3"), _signer(key), verdict=verdict)
+    # It arrives as JSON from another machine, not as this process's own dict.
+    entry = json.loads(json.dumps(_decide(A.prepare(repo, rid, "G3"), _signer(key),
+                                          verdict=verdict)))
     sent = json.loads(json.dumps(entry))        # what was sent, before any call
     _no_signing_here(monkeypatch)
 
@@ -315,12 +318,26 @@ def test_apply_signed_appends_the_decision_as_record_would(repo, key, monkeypatc
     assert done.returncode == 0, done.stdout + done.stderr
 
 
-def test_apply_signed_recomputes_a_flag_author_from_the_entry(repo, key, monkeypatch):
+def test_the_author_is_the_applying_machines_decision_never_the_entrys(repo, key,
+                                                                       monkeypatch):
+    """`record`'s rule: HEAD's author unless the CALLER names one. An entry that claims a
+    flag author of its own is a claim the applying machine did not make."""
     rid = _run(repo)
     entry = _decide(A.prepare(repo, rid, "G3", author=OTHER), _signer(key))
     _no_signing_here(monkeypatch)
-    assert A.apply_signed(repo, rid, entry)["author"] == OTHER
+    _refused(repo, rid, entry, "field-mismatch", True)
+    assert A.apply_signed(repo, rid, entry, author=OTHER)["author"] == OTHER
     assert _spawned_verify(repo, rid).returncode == 0
+
+
+def test_a_head_author_entry_applies_with_no_author_named(repo, key, monkeypatch):
+    rid = _run(repo)
+    entry = _decide(A.prepare(repo, rid, "G3"), _signer(key))
+    _no_signing_here(monkeypatch)
+    with pytest.raises(A.ApplyRefused) as caught:
+        A.apply_signed(repo, rid, entry, author=OTHER)
+    assert caught.value.code == "field-mismatch"
+    assert A.apply_signed(repo, rid, entry)["author"] == DEV
 
 
 # ── apply_signed: refusals, each before anything is written ──────────────────
@@ -450,3 +467,196 @@ def test_a_self_approval_under_forbid_is_refused_as_record_refuses_it(repo, key,
     _no_signing_here(monkeypatch)
     refused = _refused(repo, rid, entry, "self-approval", False)
     assert str(refused) == str(recorded.value)
+
+
+# ── review round 1 ───────────────────────────────────────────────────────────
+
+
+def test_a_line_appended_during_the_capture_does_not_fork_the_chain(repo, key,
+                                                                    monkeypatch):
+    """The capture runs code that is not `apply_signed`'s. A second decision applied
+    from inside it must not leave two entries naming one `prev`."""
+    rid = _run(repo)
+    prepared = A.prepare(repo, rid, "G3")
+    first = _decide(prepared, _signer(key), approver=LEAD)
+    second = _decide(prepared, _signer(key), approver=OTHER)
+    _no_signing_here(monkeypatch)
+    real, injected = F.capture, []
+
+    def capture(*args, **kwargs):
+        rows = real(*args, **kwargs)
+        if not injected:
+            injected.append(True)
+            A.apply_signed(repo, rid, second)
+        return rows
+    monkeypatch.setattr(F, "capture", capture)
+    with pytest.raises(A.ApplyRefused) as caught:
+        A.apply_signed(repo, rid, first)
+    assert (caught.value.code, caught.value.stale) == ("prev-moved", True)
+    assert [e["approver"] for e in A.read_chain(repo, rid)] == [OTHER]
+    assert A.verify_chain(repo, rid) == []
+
+
+def test_a_gate_row_the_capture_would_refuse_is_refused_before_anything_is_written(
+        repo, key, monkeypatch):
+    rid = _run(repo)
+    entry = _decide(A.prepare(repo, rid, "G3"), _signer(key))
+    F.path_of(repo, rid).write_text(
+        json.dumps({"id": "gate:G3:" + "9" * 5000, "kind": "note"}) + "\n",
+        encoding="utf-8")
+    _no_signing_here(monkeypatch)
+    _refused(repo, rid, entry, "feedback-unwritable", False)
+
+
+@pytest.mark.parametrize("damage", ["not-an-object", "no-gate", "artifacts-list",
+                                    "digest-number", "prev-null", "hash-null",
+                                    "not-json"])
+def test_a_malformed_entry_is_refused_by_name_never_a_raw_exception(repo, key,
+                                                                     monkeypatch, damage):
+    rid = _run(repo)
+    entry = _decide(A.prepare(repo, rid, "G3"), _signer(key))
+    if damage == "not-an-object":
+        entry = [entry]
+    elif damage == "no-gate":
+        del entry["gate"]
+    elif damage == "artifacts-list":
+        entry["artifacts"] = sorted(entry["artifacts"])
+    elif damage == "digest-number":
+        entry["artifacts"] = {rel: 1 for rel in entry["artifacts"]}
+    elif damage == "prev-null":
+        entry["prev"] = None
+    elif damage == "hash-null":
+        entry["hash"] = None
+    else:
+        entry["notes"] = {"a", "set"}
+    _no_signing_here(monkeypatch)
+    _refused(repo, rid, entry, "malformed-entry", False)
+
+
+@pytest.mark.parametrize("field, value", [("forced", 0), ("schema_version", 1.0),
+                                          ("schema_version", True)])
+def test_a_value_python_calls_equal_and_the_line_does_not_is_a_mismatch(
+        repo, key, monkeypatch, field, value):
+    rid = _run(repo)
+    entry = _decide(A.prepare(repo, rid, "G3"), _signer(key))
+    entry[field] = value
+    entry = _resign(entry, _signer(key))
+    _no_signing_here(monkeypatch)
+    _refused(repo, rid, entry, "field-mismatch", True)
+
+
+def test_a_signature_block_holds_exactly_what_sign_entry_writes(repo, key, monkeypatch):
+    rid = _run(repo)
+    entry = _decide(A.prepare(repo, rid, "G3"), _signer(key))
+    entry["signature"]["comment"] = "smuggled beside a valid envelope"
+    _no_signing_here(monkeypatch)
+    _refused(repo, rid, entry, "bad-signature", False)
+
+
+@pytest.mark.parametrize("at", ["yesterday", "2026-11-11T09:00:00",
+                                "2026-11-11T09:00:00.500000+00:00",
+                                "2026-11-11T10:00:00+01:00", "2026-11-11T09:00:00Z", 12])
+def test_at_is_an_instant_in_the_ledgers_own_form(repo, key, monkeypatch, at):
+    rid = _run(repo)
+    entry = _decide(A.prepare(repo, rid, "G3"), _signer(key))
+    entry["at"] = at
+    entry = _resign(entry, _signer(key))
+    _no_signing_here(monkeypatch)
+    _refused(repo, rid, entry, "bad-at", False)
+
+
+def test_notes_are_bounded(repo, key, monkeypatch):
+    rid = _run(repo)
+    prepared = A.prepare(repo, rid, "G3")
+    too_long = _decide(prepared, _signer(key), notes="x" * (A.APPLIED_NOTES_MAX + 1))
+    at_most = _decide(prepared, _signer(key), notes="x" * A.APPLIED_NOTES_MAX)
+    _no_signing_here(monkeypatch)
+    _refused(repo, rid, too_long, "bad-notes", False)
+    assert A.apply_signed(repo, rid, at_most)["notes"] == "x" * A.APPLIED_NOTES_MAX
+
+
+@pytest.mark.parametrize("cause", ["unknown-verdict", "no-approver",
+                                   "approver-not-as-judged", "phase-unreadable",
+                                   "author-unreadable", "bad-author"])
+def test_each_refusal_names_its_own_cause(repo, key, monkeypatch, cause):
+    rid = _run(repo)
+    entry = _decide(A.prepare(repo, rid, "G3"), _signer(key))
+    author = None
+    if cause == "unknown-verdict":
+        entry = _resign({**entry, "verdict": "maybe"}, _signer(key))
+    elif cause == "no-approver":
+        entry = _resign({**entry, "approver": "   "}, _signer(key))
+    elif cause == "approver-not-as-judged":
+        entry = _resign({**entry, "approver": f" {LEAD} "}, _signer(key))
+    elif cause == "phase-unreadable":
+        st = L.load(repo, rid)
+        st["phase"] = "P99"
+        L.save(repo, st)
+    elif cause == "author-unreadable":
+        def broken(_target):
+            raise OSError("git could not be asked")
+        monkeypatch.setattr(A.guardrails, "head_author", broken)
+    else:
+        author = 123
+    _no_signing_here(monkeypatch)
+    before = _tree(repo)
+    with pytest.raises(A.ApplyRefused) as caught:
+        A.apply_signed(repo, rid, entry, author=author)
+    assert (caught.value.code, caught.value.stale) == (cause, False), str(caught.value)
+    assert _tree(repo) == before
+
+
+def _codes_in_source() -> set[str]:
+    """Every literal code `approve.py` raises an `ApplyRefused` with or steps to."""
+    tree = ast.parse(Path(A.__file__).read_text(encoding="utf-8"))
+    codes = set()
+    for call in ast.walk(tree):
+        if not (isinstance(call, ast.Call) and call.args
+                and isinstance(call.args[0], ast.Constant)):
+            continue
+        func = call.func
+        if (isinstance(func, ast.Name) and func.id in ("ApplyRefused", "at")) or (
+                isinstance(func, ast.Attribute) and func.attr == "append"
+                and isinstance(func.value, ast.Name) and func.value.id == "steps"):
+            codes.add(call.args[0].value)
+    return codes
+
+
+def test_every_raise_names_a_listed_code_and_every_listed_code_is_raised():
+    assert _codes_in_source() == set(A.REFUSAL_CODES)
+    assert len(A.REFUSAL_CODES) == len(set(A.REFUSAL_CODES))
+
+
+def test_stale_is_derived_from_the_code_and_an_unknown_code_is_refused():
+    stale = {"prev-moved", "artifact-drift", "field-mismatch"}
+    assert set(A.STALE_CODES) == stale
+    for code in A.REFUSAL_CODES:
+        assert A.ApplyRefused(code, "why").stale is (code in stale)
+    with pytest.raises(ValueError):
+        A.ApplyRefused("no-such-code", "why")
+
+
+def test_a_recorded_key_the_ledger_would_refuse_is_prepared_as_record_keeps_it(
+        repo, key, monkeypatch):
+    """A key this harness once wrote and would refuse today is kept as recorded and
+    never re-pinned (`state.key_refusal`): `prepare` must agree with `record`."""
+    rid = _run(repo)
+    outside = L.run_dir(repo, rid).parent / "escape.md"
+    outside.write_text("recorded once\n", encoding="utf-8")
+    st = L.load(repo, rid)
+    st["artifacts"]["../escape.md"] = L.sha256_of(outside)
+    L.save(repo, st)
+    outside.write_text("edited since\n", encoding="utf-8")
+    prepared = A.prepare(repo, rid, "G3")
+    monkeypatch.setenv(A.SIGNING_KEY_ENV, str(key))
+    written = A.record(repo, rid, "G3", "approve", LEAD)
+    assert prepared == {k: v for k, v in written.items() if k not in DECISION}
+    assert prepared["artifacts"]["../escape.md"] == st["artifacts"]["../escape.md"]
+
+
+def test_no_verifier_is_refused_not_stale(repo, key, monkeypatch):
+    rid = _run(repo)
+    entry = _decide(A.prepare(repo, rid, "G3"), _signer(key))
+    _no_signing_here(monkeypatch)
+    monkeypatch.setitem(sys.modules, "securesystemslib.dsse", None)
+    _refused(repo, rid, entry, "no-verifier", False)
