@@ -162,6 +162,24 @@ def pending_edits(target: Path, run_id: str) -> tuple[list[tuple[str, str]],
     return edited, lost
 
 
+def accepted(target: Path, run_id: str) -> dict[str, str]:
+    """The run's artifact map as `capture` would leave it, WITHOUT writing (T714).
+
+    `pending_edits`, read-only, gives the edited artifacts; each is hashed where
+    `repin` would hash it - under `state.artifact_key`, a key the ledger would
+    refuse left as recorded - so `approve.prepare` returns the digests a decision
+    taken now would pin. Nothing is kept, saved or appended."""
+    target = Path(target)
+    out = dict(ledger.load(target, run_id).get("artifacts", {}))
+    edited, _ = pending_edits(target, run_id)
+    for rel, _was in edited:
+        if ledger.key_refusal(rel):
+            continue
+        key = ledger.artifact_key(rel)
+        out[key] = ledger.digest_of(ledger.run_dir(target, run_id) / key, target)
+    return out
+
+
 def repin(target: Path, run_id: str, rels: list[str]) -> dict[str, str]:
     """Re-hash each artifact and return `rel -> the accepted digest`.
 
