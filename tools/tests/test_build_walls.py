@@ -135,3 +135,74 @@ def test_no_worktree_record_is_no_problem(repo):
     _commit(repo, ".env", "EXAMPLE=1\n")
     assert W.build_walls(repo, run_id) == []
     assert not [p for p in ST.verify(repo, run_id, "P4") if "protected" in p]
+
+
+# ── fix round 1 ──────────────────────────────────────────────────────────────
+
+
+def test_upstream_work_merged_into_the_run_is_not_charged_to_it(repo):
+    """A run that merges its base branch brings upstream's commits into `base..HEAD`.
+    Only the run's own commits, walked by first parent, answer to the walls."""
+    (repo / ".sdlc" / "policy.yml").write_text("max_lines_per_batch: 10\n", encoding="utf-8")
+    main = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    run_id = _run_on_its_tree(repo)
+    _git(repo, "checkout", "-q", "-b", "sdlc/run")
+    _commit(repo, "src/mine.py", "a = 1\n", "the run's own work")
+    _git(repo, "checkout", "-q", main)
+    _commit(repo, ".env", "EXAMPLE=1\n", "upstream")
+    _commit(repo, "src/upstream.py", "".join(f"u{i} = {i}\n" for i in range(60)), "upstream")
+    _git(repo, "checkout", "-q", "sdlc/run")
+    _git(repo, "-c", "user.name=walls", "-c", "user.email=walls@example.invalid",
+         "merge", "-q", "--no-ff", "-m", "merge upstream", main)
+    assert W.build_walls(repo, run_id) == []
+
+    _commit(repo, ".env", "EXAMPLE=2\n", "the run touches it too")
+    problems = W.build_walls(repo, run_id)
+    assert len(problems) == 1 and ".env: a protected path" in problems[0]
+
+
+@pytest.mark.parametrize("entry, why", [
+    ("not-an-object", "not a readable record entry"),
+    ({"mode": "worktree", "tree": "{repo}", "home": "{repo}", "base": ""}, "no base"),
+    ({"mode": "in-place", "home": "{repo}"}, "no base"),
+    ({"mode": "worktree", "base": "abc"}, "no tree"),
+    ({"mode": "worktree", "tree": "{repo}/gone", "home": "{repo}/gone", "base": "abc"},
+     "not there"),
+])
+def test_a_component_the_walls_could_not_look_at_is_a_problem(repo, entry, why):
+    run_id = L.create(repo, "requirement", "a change")["run_id"]
+    if isinstance(entry, dict):
+        entry = {k: v.replace("{repo}", str(repo)) for k, v in entry.items()}
+    _record(repo, run_id, {"api": entry})
+    problems = W.build_walls(repo, run_id)
+    assert len(problems) == 1
+    assert problems[0].startswith("api: the walls could not be checked")
+    assert why in problems[0]
+
+
+def test_a_removed_tree_is_still_skipped(repo):
+    run_id = L.create(repo, "requirement", "a change")["run_id"]
+    _record(repo, run_id, {"api": {"mode": "worktree", "tree": str(repo / "gone"),
+                                   "home": str(repo / "gone"), "base": "abc",
+                                   "removed_at": "2026-12-03T00:00:00Z"}})
+    assert W.build_walls(repo, run_id) == []
+
+
+def test_diff_settings_in_the_repository_change_nothing(repo):
+    """`diff.relative` hid a root file from a tree recorded at a subdirectory, and
+    `diff.noprefix` broke the budget's `b/` reading. The walls pin both."""
+    (repo / ".sdlc" / "policy.yml").write_text("max_lines_per_batch: 3\n", encoding="utf-8")
+    (repo / "api").mkdir()
+    (repo / "api" / "keep.txt").write_text("k\n", encoding="utf-8")
+    _git(repo, "add", "api/keep.txt")
+    _git(repo, "commit", "-q", "-m", "a component")
+    run_id = L.create(repo, "requirement", "a change")["run_id"]
+    _record(repo, run_id, {"api": {"mode": "worktree", "home": str(repo / "api"),
+                                   "base": _git(repo, "rev-parse", "HEAD")}})
+    _git(repo, "config", "diff.relative", "true")
+    _git(repo, "config", "diff.noprefix", "true")
+    _commit(repo, ".env", "EXAMPLE=1\n")
+    big = _commit(repo, "src/big.py", "".join(f"b{i} = {i}\n" for i in range(5)))
+    problems = W.build_walls(repo, run_id)
+    assert any(".env: a protected path" in p for p in problems), problems
+    assert any(f"commit {big[:12]}: 5 changed lines" in p for p in problems), problems
