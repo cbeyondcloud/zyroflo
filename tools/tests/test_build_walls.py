@@ -206,3 +206,52 @@ def test_diff_settings_in_the_repository_change_nothing(repo):
     problems = W.build_walls(repo, run_id)
     assert any(".env: a protected path" in p for p in problems), problems
     assert any(f"commit {big[:12]}: 5 changed lines" in p for p in problems), problems
+
+
+def test_nuls_inside_a_file_do_not_cut_a_commit_apart(repo):
+    """Text at the head and NULs further on is diffed as text, so the NULs reach
+    the patch. A NUL was the commit separator: the commit fell into pieces, each
+    under the budget, and a 485-line commit passed a 50-line one."""
+    (repo / ".sdlc" / "policy.yml").write_text("max_lines_per_batch: 50\n", encoding="utf-8")
+    run_id = _run_on_its_tree(repo)
+    text = "x\n" * 4500 + "".join(f"\0 line {i}\n" for i in range(485))
+    big = _commit(repo, "src/data.txt", text, "nuls")
+    problems = W.build_walls(repo, run_id)
+    assert len(problems) == 1, problems
+    assert f"commit {big[:12]}: 4985 changed lines in one batch, budget 50" in problems[0]
+
+
+def test_a_diff_attribute_does_not_hide_lines_from_the_budget(repo):
+    """`*.py -diff` made git print "Binary files differ" for a 400-line commit,
+    which counted as no lines at all."""
+    (repo / ".sdlc" / "policy.yml").write_text("max_lines_per_batch: 50\n", encoding="utf-8")
+    run_id = _run_on_its_tree(repo)
+    (repo / ".gitattributes").write_text("*.py -diff\n", encoding="utf-8")
+    _git(repo, "add", ".gitattributes")
+    big = _commit(repo, "src/big.py", "".join(f"b{i} = {i}\n" for i in range(400)), "hidden")
+    problems = W.build_walls(repo, run_id)
+    assert any(f"commit {big[:12]}: 401 changed lines in one batch, budget 50" in p
+               for p in problems), problems
+
+
+def test_a_carriage_return_cannot_forge_an_exempt_file_header(repo):
+    """git ends a patch line only at a LF; `budget` read lines with `splitlines`,
+    which also breaks at a bare CR. A CR then `diff --git ... b/uv.lock` inside
+    one added line made the lines after it count as an exempt lockfile's."""
+    (repo / ".sdlc" / "policy.yml").write_text("max_lines_per_batch: 50\n", encoding="utf-8")
+    run_id = _run_on_its_tree(repo)
+    text = "x\rdiff --git a/uv.lock b/uv.lock\n" + "".join(f"b{i}\n" for i in range(99))
+    big = _commit(repo, "src/big.txt", text, "forged")
+    problems = W.build_walls(repo, run_id)
+    assert any(f"commit {big[:12]}: 100 changed lines in one batch, budget 50" in p
+               for p in problems), problems
+
+
+@pytest.mark.parametrize("text", [
+    "stray text before any commit\n",
+    "TOKEN not-a-sha\n",
+    "TOKEN " + "a" * 39 + "\n",
+])
+def test_a_log_the_walls_cannot_split_fails_closed(text):
+    with pytest.raises(W.trees.WorktreeError, match="could not be read"):
+        W._split_commits(text, "TOKEN")

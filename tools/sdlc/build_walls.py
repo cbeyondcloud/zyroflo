@@ -9,12 +9,14 @@ with nobody told.
 
 `build_walls` asks once, from the run's own record: for each tree the run
 works in, every commit the run itself made since the base the record holds,
-and every path those commits changed. `stage.verify` asks it for P4, so leaving the build
-step is refused while a wall is broken, and `--force` records the override
-the way every other one is recorded.
+and every path those commits changed. `stage.verify` asks it for P4, so
+leaving the build step is refused while a wall is broken, and `--force`
+records the override the way every other one is recorded.
 """
 from __future__ import annotations
 
+import re
+import secrets
 from pathlib import Path
 
 from tools.sdlc import policy as guardrails
@@ -32,8 +34,14 @@ SHORT = 12
 PINNED = ("-c", "diff.relative=false", "-c", "diff.noprefix=false",
           "-c", "core.quotePath=false")
 
-#: What starts each commit in the one `git log -p` pass: a NUL, then its sha.
-_COMMIT = "%x00%H"
+#: How a patch is forced to show every line: as text even for a file git thinks
+#: binary (or one a `-diff` attribute marks so), and never through a textconv
+#: or an external diff a repository configures, either of which could print
+#: fewer lines than the commit changed.
+AS_TEXT = ("--text", "--no-textconv", "--no-ext-diff")
+
+#: A commit id: sha-1, or sha-256 in a repository that uses it.
+_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
 
 def _unchecked(name: str, why: str) -> str:
@@ -75,22 +83,41 @@ def _trees(record: dict) -> tuple[list[tuple[str, str, str]], list[str]]:
     return out, problems
 
 
+def _split_commits(text: str, token: str) -> list[tuple[str, str]]:
+    """`(sha, patch)` per commit in a `git log -p` whose format line is `token`,
+    a space and the sha. A line starts a commit only when it is that whole line:
+    a patch's own lines start with `+`, `-`, a space or a header word, and the
+    token is drawn fresh for each call, so no file's content can forge one. Any
+    other shape - text before the first commit, a token line not followed by a
+    commit id - raises, so the walls fail closed rather than guess."""
+    out: list[tuple[str, list[str]]] = []
+    for line in text.split("\n"):
+        if line.startswith(token + " "):
+            sha = line[len(token) + 1:]
+            if not _SHA.fullmatch(sha):
+                raise trees.WorktreeError(f"the log could not be read: {sha[:80]!r} "
+                                          "is not a commit id")
+            out.append((sha, []))
+        elif out:
+            out[-1][1].append(line)
+        elif line:
+            raise trees.WorktreeError("the log could not be read: text before its "
+                                      "first commit")
+    # The blank line git prints after each sha, and at the very end, is not part
+    # of the commit's patch.
+    return [(sha, "\n".join(lines).strip("\n")) for sha, lines in out]
+
+
 def _own_commits(where: Path, base: str, own: str) -> list[tuple[str, str]]:
     """`(sha, patch)` for each commit THIS RUN made since `base`: first parent only,
     so upstream's commits a merge brought in are never walked, and no merge commit
     itself, whose diff is upstream's work. The run folder is left out of every
-    patch. One `git log -p` pass, split on the NUL each commit starts with."""
-    text = trees.git(where, *PINNED, "log", "-p", "--first-parent", "--no-merges",
-                     "--no-renames", "--no-color", f"--format={_COMMIT}",
+    patch, and every patch is forced to text (`AS_TEXT`). One `git log -p` pass."""
+    token = "sdlc-commit-" + secrets.token_hex(16)
+    text = trees.git(where, *PINNED, "log", "-p", *AS_TEXT, "--first-parent",
+                     "--no-merges", "--no-renames", "--no-color", f"--format={token} %H",
                      f"{base}..HEAD", "--", ":/", f":(top,exclude){own}", raw=True)
-    out = []
-    for chunk in text.split("\0"):
-        sha, _, patch = chunk.partition("\n")
-        if sha.strip():
-            # No blank line handed on: `budget` counts an empty line as a
-            # changed one (`"" in "+-"`), and git puts one after each sha.
-            out.append((sha.strip(), patch.strip("\n")))
-    return out
+    return _split_commits(text, token)
 
 
 def _own_paths(where: Path, base: str, own: str) -> list[str]:

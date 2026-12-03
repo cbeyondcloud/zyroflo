@@ -5340,7 +5340,10 @@ def budget(policy: dict, diff_text: str) -> list[str]:
     """
     files, lines, exempt = [], 0, 0
     current_exempt = False
-    for line in diff_text.splitlines():
+    # Lines end at a LF only, as git ends them: `splitlines` also breaks at a
+    # bare CR (and other separators) inside an added line, and the text after
+    # one could forge a `diff --git` header naming an exempt file (T721).
+    for line in diff_text.split("\n"):
         if line.startswith("+++ ") or line.startswith("--- "):
             continue
         if line.startswith("diff --git "):
@@ -5350,7 +5353,9 @@ def budget(policy: dict, diff_text: str) -> list[str]:
             (files.append(rel) if not current_exempt else None)
             exempt += 1 if current_exempt else 0
             continue
-        if not current_exempt and line[:1] in "+-" and not line.startswith(("+++", "---")):
+        # `line[:1]` of an empty line is "", which `in` finds in any string (T723).
+        if (not current_exempt and line[:1] and line[:1] in "+-"
+                and not line.startswith(("+++", "---"))):
             lines += 1
 
     problems = []
