@@ -5331,6 +5331,10 @@ def _git_free_text(arg: str) -> bool:
     return bool(set(letters) & {"m", "F"}) or letters[:1] in ("S", "G")
 
 
+#: A hunk header's old and new line counts (a missing count is 1).
+_HUNK = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+
+
 def budget(policy: dict, diff_text: str) -> list[str]:
     """Whether one batch is small enough for a human to actually review.
 
@@ -5340,22 +5344,42 @@ def budget(policy: dict, diff_text: str) -> list[str]:
     """
     files, lines, exempt = [], 0, 0
     current_exempt = False
+    # The `--- a/x` and `+++ b/x` headers come only outside a hunk; inside one,
+    # `+++ x` is an added `++ x` and `--- x` a removed `-- x`, and skipping
+    # those let such lines past the budget (T721). A hunk is as long as its
+    # `@@ -a,b +c,d @@` says; one whose counts cannot be read lasts to the next
+    # file, the safe side.
+    old = new = 0
+    unbounded = False
     # Lines end at a LF only, as git ends them: `splitlines` also breaks at a
     # bare CR (and other separators) inside an added line, and the text after
     # one could forge a `diff --git` header naming an exempt file (T721).
     for line in diff_text.split("\n"):
-        if line.startswith("+++ ") or line.startswith("--- "):
-            continue
         if line.startswith("diff --git "):
+            # Never a hunk's line: those start with `+`, `-`, a space or `\`.
+            old = new = 0
+            unbounded = False
             parts = line.split(" b/", 1)
             rel = parts[1].strip() if len(parts) == 2 else ""
             current_exempt = matches(rel, policy["budget_exempt"])
             (files.append(rel) if not current_exempt else None)
             exempt += 1 if current_exempt else 0
             continue
+        in_hunk = unbounded or old > 0 or new > 0
+        if not in_hunk and line.startswith("@@"):
+            counts = _HUNK.match(line)
+            if counts:
+                old, new = (int(n) if n is not None else 1 for n in counts.groups())
+            else:
+                unbounded = True
+            continue
+        if not in_hunk and line.startswith(("+++ ", "--- ")):
+            continue
+        sign = line[:1]
+        new -= 1 if sign in ("+", " ") and new else 0
+        old -= 1 if sign in ("-", " ") and old else 0
         # `line[:1]` of an empty line is "", which `in` finds in any string (T723).
-        if (not current_exempt and line[:1] and line[:1] in "+-"
-                and not line.startswith(("+++", "---"))):
+        if not current_exempt and line[:1] and line[:1] in "+-":
             lines += 1
 
     problems = []
@@ -5548,8 +5572,10 @@ def main(argv: list[str] | None = None) -> int:
             findings["confinement"] = confinement(policy, target, args.run, args.write)
     if args.diff:
         try:
+            # Bytes, not text mode: text mode turns a bare CR into a LF, which
+            # `budget` reads as a line end (T721).
             findings["budget"] = budget(
-                policy, Path(args.diff).read_text(encoding="utf-8", errors="replace"))
+                policy, Path(args.diff).read_bytes().decode("utf-8", "replace"))
         except OSError as exc:
             print(f"!! {exc}")
             return 2

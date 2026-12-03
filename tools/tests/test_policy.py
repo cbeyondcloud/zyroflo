@@ -1758,6 +1758,33 @@ def test_too_many_files_is_named_with_the_budget():
     assert len(problems) == 1 and "60 files" in problems[0] and "budget 40" in problems[0]
 
 
+@pytest.mark.parametrize("sign", ["+", "-"])
+def test_a_changed_line_that_looks_like_a_header_is_counted(sign):
+    """Inside a hunk, `+++ x` is an added `++ x` and `--- x` a removed `-- x`:
+    the file headers are only the lines before a file's first `@@`."""
+    text = ("diff --git a/src/f.py b/src/f.py\n--- a/src/f.py\n+++ b/src/f.py\n"
+            "@@ -1,2000 +1,2000 @@\n"
+            + "".join(f"{sign}{sign}{sign} line {i}\n" for i in range(2000)))
+    problems = P.budget(dict(P.DEFAULTS), text)
+    assert len(problems) == 1 and "2000 changed lines" in problems[0], problems
+
+
+def _forged_lockfile_diff() -> bytes:
+    """One added line holding a bare CR and a forged header for an exempt
+    lockfile, then 1600 lines git would count as `src/a.py`'s."""
+    return ("diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n"
+            "@@ -0,0 +1,1601 @@\n+x\rdiff --git a/uv.lock b/uv.lock\n"
+            + "".join(f"+line {i}\n" for i in range(1600))).encode("utf-8")
+
+
+def test_a_diff_file_with_a_bare_cr_cannot_forge_an_exempt_header(repo, tmp_path, capsys):
+    """Text-mode reading turned the bare CR into a LF before `budget` saw it."""
+    diff = tmp_path / "change.diff"
+    diff.write_bytes(_forged_lockfile_diff())
+    assert P.main(["--target", str(repo), "--diff", str(diff)]) == 1
+    assert "1601 changed lines" in capsys.readouterr().out
+
+
 def test_too_many_lines_is_named_separately():
     problems = P.budget(dict(P.DEFAULTS), _diff(3, 800))
     assert len(problems) == 1 and "2400 changed lines" in problems[0]

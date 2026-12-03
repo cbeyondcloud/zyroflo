@@ -304,6 +304,25 @@ def test_d_too_many_lines_is_refused_even_in_few_files(repo, run):
     assert not G.allowed(verdict) and "budget" in verdict["walls"]
 
 
+def test_d_a_bare_cr_in_a_diff_file_cannot_forge_an_exempt_lockfile(repo, run, tmp_path):
+    """`guard --diff` read the file in text mode, which turned a bare CR into a
+    LF, so a forged `diff --git ... b/uv.lock` inside one added line made the
+    1600 lines after it a lockfile's, exempt from the budget."""
+    diff = tmp_path / "change.diff"
+    diff.write_bytes(("diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n"
+                      "@@ -0,0 +1,1601 @@\n+x\rdiff --git a/uv.lock b/uv.lock\n"
+                      + "".join(f"+line {i}\n" for i in range(1600))).encode("utf-8"))
+    assert G.main(["--target", str(repo), "--run", run, "--diff", str(diff)]) == 1
+
+
+def test_d_header_like_changed_lines_count_against_the_budget(repo, run):
+    """An added `++ x` is `+++ x` in the diff: inside a hunk it is a change."""
+    text = ("diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n"
+            "@@ -0,0 +1,1600 @@\n" + "".join(f"+++ line {i}\n" for i in range(1600)))
+    verdict = G.check(repo, run, diff=text)
+    assert not G.allowed(verdict) and "budget" in verdict["walls"]
+
+
 def test_d_a_lockfile_does_not_push_a_real_change_over_the_line(repo, run):
     text = diff_of(files=39) + diff_of(files=1, lines=5000, name="uv.lock")
     verdict = G.check(repo, run, diff=text)

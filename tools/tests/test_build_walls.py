@@ -247,6 +247,42 @@ def test_a_carriage_return_cannot_forge_an_exempt_file_header(repo):
                for p in problems), problems
 
 
+@pytest.mark.parametrize("prefix", ["++", "--"])
+def test_a_line_whose_content_starts_like_a_header_is_still_counted(repo, prefix):
+    """An added `++x` prints as `+++x` and a removed `--x` as `---x`. `budget`
+    took both for file headers, so 400 such lines passed a 50-line budget."""
+    (repo / ".sdlc" / "policy.yml").write_text("max_lines_per_batch: 50\n", encoding="utf-8")
+    lines = "".join(f"{prefix} line {i}\n" for i in range(400))
+    if prefix == "--":
+        _commit(repo, "src/big.txt", lines, "to remove")
+    run_id = _run_on_its_tree(repo)
+    big = _commit(repo, "src/big.txt", "" if prefix == "--" else lines, "header-like")
+    problems = W.build_walls(repo, run_id)
+    assert any(f"commit {big[:12]}: 400 changed lines in one batch, budget 50" in p
+               for p in problems), problems
+
+
+def test_a_signature_shown_by_the_repositorys_config_changes_nothing(repo):
+    """`log.showSignature` prints gpg's verdict before each signed commit, on
+    the same output the walls read: every P4 failed closed, and the paths call
+    read gpg's lines as paths. The walls pin it off."""
+    run_id = _run_on_its_tree(repo)
+    (repo / ".env").write_text("EXAMPLE=1\n", encoding="utf-8")
+    _git(repo, "add", "-f", ".env")
+    body = (f"tree {_git(repo, 'write-tree')}\nparent {_git(repo, 'rev-parse', 'HEAD')}\n"
+            "author walls <walls@example.invalid> 1700000000 +0000\n"
+            "committer walls <walls@example.invalid> 1700000000 +0000\n"
+            "gpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEzBAABCAAdFiEE\n"
+            " -----END PGP SIGNATURE-----\n\nsigned\n")
+    (repo.parent / "commit.txt").write_bytes(body.encode("utf-8"))
+    signed = _git(repo, "hash-object", "-t", "commit", "-w", str(repo.parent / "commit.txt"))
+    _git(repo, "update-ref", "HEAD", signed)
+    _git(repo, "config", "log.showSignature", "true")
+    problems = W.build_walls(repo, run_id)
+    assert len(problems) == 1, problems
+    assert problems[0].startswith("api: .env: a protected path"), problems
+
+
 @pytest.mark.parametrize("text", [
     "stray text before any commit\n",
     "TOKEN not-a-sha\n",

@@ -27,12 +27,16 @@ from tools.sdlc import worktree as trees
 #: repository a person will read the sentence about.
 SHORT = 12
 
+# The rule for PINNED and AS_TEXT: anything a repository can set that changes
+# what a patch prints is pinned or overridden here.
+
 #: The settings a repository could set that change what a diff SAYS: a relative
 #: diff hides a root file from a tree recorded at a subdirectory, no prefix breaks
-#: the `b/` the budget reads, and a quoted path is not the path. Pinned on every
-#: diff-producing call.
+#: the `b/` the budget reads, a quoted path is not the path, and a shown
+#: signature puts gpg's lines before a commit's token line (and among the
+#: paths). Pinned on every log call.
 PINNED = ("-c", "diff.relative=false", "-c", "diff.noprefix=false",
-          "-c", "core.quotePath=false")
+          "-c", "core.quotePath=false", "-c", "log.showSignature=false")
 
 #: How a patch is forced to show every line: as text even for a file git thinks
 #: binary (or one a `-diff` attribute marks so), and never through a textconv
