@@ -34,9 +34,11 @@ SHORT = 12
 #: diff hides a root file from a tree recorded at a subdirectory, no prefix breaks
 #: the `b/` the budget reads, a quoted path is not the path, and a shown
 #: signature puts gpg's lines before a commit's token line (and among the
-#: paths). Pinned on every log call.
+#: paths), and a blank context line printed empty (`suppressBlankEmpty`) is not
+#: the ` ` line a reader of the patch expects. Pinned on every log call.
 PINNED = ("-c", "diff.relative=false", "-c", "diff.noprefix=false",
-          "-c", "core.quotePath=false", "-c", "log.showSignature=false")
+          "-c", "core.quotePath=false", "-c", "log.showSignature=false",
+          "-c", "diff.suppressBlankEmpty=false")
 
 #: How a patch is forced to show every line: as text even for a file git thinks
 #: binary (or one a `-diff` attribute marks so), and never through a textconv

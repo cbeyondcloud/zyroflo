@@ -262,6 +262,22 @@ def test_a_line_whose_content_starts_like_a_header_is_still_counted(repo, prefix
                for p in problems), problems
 
 
+def test_suppress_blank_empty_in_the_repositorys_config_changes_nothing(repo):
+    """`diff.suppressBlankEmpty` prints a blank context line as an empty line.
+    `budget` lost its place in the hunk there, and the `+++ y` lines of the next
+    hunk vanished as file headers: 102 changed lines were counted as 2."""
+    (repo / ".sdlc" / "policy.yml").write_text("max_lines_per_batch: 50\n", encoding="utf-8")
+    blanks = "".join(f"line {i}\n" if i % 3 else "\n" for i in range(60))
+    _commit(repo, "src/a.txt", blanks, "blanks")
+    run_id = _run_on_its_tree(repo)
+    _git(repo, "config", "diff.suppressBlankEmpty", "true")
+    big = _commit(repo, "src/a.txt", blanks.replace("line 2\n", "two\n").replace(
+        "line 50\n", "line 50\n" + "".join(f"++ y{i}\n" for i in range(100))), "work")
+    problems = W.build_walls(repo, run_id)
+    assert any(f"commit {big[:12]}: 102 changed lines in one batch, budget 50" in p
+               for p in problems), problems
+
+
 def test_a_signature_shown_by_the_repositorys_config_changes_nothing(repo):
     """`log.showSignature` prints gpg's verdict before each signed commit, on
     the same output the walls read: every P4 failed closed, and the paths call
