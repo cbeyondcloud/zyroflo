@@ -315,28 +315,136 @@ def test_a_log_the_walls_cannot_split_fails_closed(text):
 @pytest.mark.parametrize("key, value", [
     ("diff.srcPrefix", "src/"),
     ("diff.dstPrefix", "dst/"),
-    ("diff.mnemonicPrefix", "true"),
 ])
 def test_diff_prefix_settings_in_the_repository_change_nothing(repo, key, value):
-    """`diff.srcPrefix`, `diff.dstPrefix` and `diff.mnemonicPrefix` change the
-    `--- a/`, `+++ b/` and `diff --git a/... b/...` lines.  The walls must pin
-    them so the patch parsing is unaffected: same files, same lines, same
-    lockfile exemption as without the setting.
+    """`diff.srcPrefix` and `diff.dstPrefix` change the `--- a/`, `+++ b/` and
+    `diff --git a/... b/...` lines.  The walls must pin them so the patch parsing
+    is unaffected: same files, same lines, same lockfile exemption.
 
     Without the fix `diff.dstPrefix=dst/` breaks the `diff --git` split on
     ` b/`, so a lockfile ceases to be exempt and its lines are counted, pushing
-    a commit over the budget when it should be under."""
+    a commit over the budget when it should be under.
+
+    Positive assertions: the non-exempt over-budget commit IS named, and the
+    lockfile IS excluded (so the budget counts only the non-exempt lines)."""
     (repo / ".sdlc" / "policy.yml").write_text(
         "max_lines_per_batch: 50\n", encoding="utf-8")
     run_id = _run_on_its_tree(repo)
     _git(repo, "config", key, value)
-    # A lockfile change (60 lines, would be budget_exempt) and a small regular
-    # file (3 lines, well under the 50-line budget). Without correct pinning
-    # the lockfile is not recognised as exempt and the total hits 63 > 50.
+    # A lockfile change (60 lines, budget_exempt) in one commit, and a 55-line
+    # non-exempt file in another. Without correct pinning the lockfile is not
+    # recognised as exempt and its commit hits 60 > 50.
     _commit(repo, "uv.lock",
             "".join(f"lock-{i}\n" for i in range(60)), "lockfile update")
-    _commit(repo, "src/app.py", "a = 1\nb = 2\nc = 3\n", "small change")
+    big = _commit(repo, "src/big.py",
+                  "".join(f"b{i} = {i}\n" for i in range(55)), "big change")
     problems = W.build_walls(repo, run_id)
-    assert problems == [], (
-        f"expected no problems (lockfile exempt, 3 lines < 50), got: {problems}"
-    )
+    # The lockfile commit must NOT appear (exempt). The big commit must.
+    assert len(problems) == 1, (
+        f"expected exactly 1 problem (the big commit), got: {problems}")
+    assert f"commit {big[:12]}: 55 changed lines in one batch, budget 50" in (
+        problems[0]), problems
+
+
+def test_mnemonic_prefix_is_pinned_defensively(repo):
+    """`diff.mnemonicPrefix` does not affect `git log -p` on git 2.5x (it
+    applies to working-tree diffs only), so this is a no-change check: the
+    walls still see the same files and counts with the setting on."""
+    (repo / ".sdlc" / "policy.yml").write_text(
+        "max_lines_per_batch: 50\n", encoding="utf-8")
+    run_id = _run_on_its_tree(repo)
+    _git(repo, "config", "diff.mnemonicPrefix", "true")
+    big = _commit(repo, "src/big.py",
+                  "".join(f"b{i} = {i}\n" for i in range(55)), "big change")
+    problems = W.build_walls(repo, run_id)
+    assert len(problems) == 1, problems
+    assert f"commit {big[:12]}: 55 changed lines" in problems[0], problems
+
+
+# ── submodule settings ──────────────────────────────────────────────────────
+
+
+def _add_submodule(parent: Path, child: Path, name: str) -> None:
+    """Add `child` as a submodule of `parent` at path `name`."""
+    _git(parent, "-c", "protocol.file.allow=always",
+         "submodule", "add", str(child), name)
+    _git(parent, "commit", "-q", "-m", f"add submodule {name}")
+
+
+def _make_sub_repo(tmp_path: Path, name: str) -> Path:
+    """A minimal repository that can be added as a submodule."""
+    sub = tmp_path / name
+    sub.mkdir()
+    _git(sub, "init", "-q")
+    (sub / "lib.py").write_text("v = 1\n", encoding="utf-8")
+    _git(sub, "add", "lib.py")
+    _git(sub, "commit", "-q", "-m", "initial")
+    return sub
+
+
+@pytest.mark.parametrize("hide_via", [
+    "gitmodules",
+    "config",
+])
+def test_submodule_pointer_seen_despite_ignore_settings(repo, tmp_path, hide_via):
+    """`diff.ignoreSubmodules=all` or `.gitmodules ignore=all` hides a
+    committed submodule pointer change from `git log`. The walls must pass
+    `--ignore-submodules=none` so the bump is still seen as a changed path."""
+    sub = _make_sub_repo(tmp_path, "ext")
+    _add_submodule(repo, sub, "ext")
+    run_id = _run_on_its_tree(repo)
+    # Bump the submodule pointer: push a new commit in the child, then update
+    # the parent's checkout of it so `git add ext` records the new sha.
+    (sub / "lib.py").write_text("v = 2\n", encoding="utf-8")
+    _git(sub, "add", "lib.py")
+    _git(sub, "commit", "-q", "-m", "bump")
+    _git(repo / "ext", "fetch")
+    _git(repo / "ext", "checkout", _git(sub, "rev-parse", "HEAD"))
+    _git(repo, "add", "ext")
+    _git(repo, "commit", "-q", "-m", "bump submodule")
+    # Hide the pointer change.
+    if hide_via == "gitmodules":
+        gm = repo / ".gitmodules"
+        gm.write_text(
+            gm.read_text(encoding="utf-8").rstrip()
+            + "\n\tignore = all\n", encoding="utf-8")
+        _git(repo, "add", ".gitmodules")
+        _git(repo, "commit", "-q", "-m", "hide submodule in .gitmodules")
+    else:
+        _git(repo, "config", "diff.ignoreSubmodules", "all")
+    # Make the submodule path protected so the walls catch it.
+    (repo / ".sdlc" / "policy.yml").write_text(
+        'protected_paths: ["ext"]\n', encoding="utf-8")
+    problems = W.build_walls(repo, run_id)
+    assert any("ext" in p and "protected path" in p for p in problems), (
+        f"expected the submodule bump to be seen as a protected path, "
+        f"got: {problems}")
+
+
+def test_submodule_diff_format_does_not_inflate_the_budget(repo, tmp_path):
+    """`diff.submodule=diff` injects inner `diff --git` headers for each file
+    inside the submodule, so a 1-line pointer bump is counted as many lines.
+    The walls must pin `diff.submodule=short` so the count stays small."""
+    (repo / ".sdlc" / "policy.yml").write_text(
+        "max_lines_per_batch: 10\n", encoding="utf-8")
+    sub = _make_sub_repo(tmp_path, "ext")
+    _add_submodule(repo, sub, "ext")
+    run_id = _run_on_its_tree(repo)
+    # Bump the submodule with many inner changes.
+    for i in range(80):
+        (sub / f"f{i}.py").write_text(f"x = {i}\n", encoding="utf-8")
+    _git(sub, "add", ".")
+    _git(sub, "commit", "-q", "-m", "many files")
+    _git(repo / "ext", "fetch")
+    _git(repo / "ext", "checkout", _git(sub, "rev-parse", "HEAD"))
+    _git(repo, "add", "ext")
+    _git(repo, "commit", "-q", "-m", "bump submodule")
+    _git(repo, "config", "diff.submodule", "diff")
+    problems = W.build_walls(repo, run_id)
+    # With `diff.submodule=short` pinned, the bump is a few lines, well under
+    # the 10-line budget (only the .gitmodules commit at submodule-add time
+    # could be large, and that is before the run's base).
+    budget_problems = [p for p in problems if "changed lines" in p]
+    assert budget_problems == [], (
+        f"expected no over-budget commit (submodule pinned short), "
+        f"got: {budget_problems}")

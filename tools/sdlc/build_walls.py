@@ -35,20 +35,26 @@ SHORT = 12
 #: the `b/` the budget reads, a quoted path is not the path, a shown signature
 #: puts gpg's lines before a commit's token line (and among the paths), a blank
 #: context line printed empty (`suppressBlankEmpty`) is not the ` ` line a reader
-#: of the patch expects, and a custom `srcPrefix`/`dstPrefix` or `mnemonicPrefix`
-#: changes the `a/`/`b/` the `diff --git` split relies on. Pinned on every log
-#: call.
+#: of the patch expects, a custom `srcPrefix`/`dstPrefix` changes the `a/`/`b/`
+#: the `diff --git` split relies on, `mnemonicPrefix` is pinned defensively (no
+#: effect on `log -p` on git 2.5x), `ignoreSubmodules` or `.gitmodules ignore`
+#: hides a committed pointer bump, and `diff.submodule=diff` injects inner
+#: `diff --git` headers that inflate the line count. Pinned on every log call.
 PINNED = ("-c", "diff.relative=false", "-c", "diff.noprefix=false",
           "-c", "core.quotePath=false", "-c", "log.showSignature=false",
           "-c", "diff.suppressBlankEmpty=false",
           "-c", "diff.srcPrefix=a/", "-c", "diff.dstPrefix=b/",
-          "-c", "diff.mnemonicPrefix=false")
+          "-c", "diff.mnemonicPrefix=false",
+          "-c", "diff.submodule=short")
 
 #: How a patch is forced to show every line: as text even for a file git thinks
 #: binary (or one a `-diff` attribute marks so), and never through a textconv
 #: or an external diff a repository configures, either of which could print
-#: fewer lines than the commit changed.
-AS_TEXT = ("--text", "--no-textconv", "--no-ext-diff")
+#: fewer lines than the commit changed. `--ignore-submodules=none` undoes both
+#: `diff.ignoreSubmodules` and `.gitmodules ignore=all` (the `-c` form does not
+#: undo the `.gitmodules` one).
+AS_TEXT = ("--text", "--no-textconv", "--no-ext-diff",
+           "--ignore-submodules=none")
 
 #: A commit id: sha-1, or sha-256 in a repository that uses it.
 _SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
@@ -134,7 +140,8 @@ def _own_paths(where: Path, base: str, own: str) -> list[str]:
     """Every path the run's own commits (as `_own_commits` walks them) changed:
     the union of their diffs, so both walls answer about the same commits."""
     names = trees.git(where, *PINNED, "log", "--first-parent", "--no-merges",
-                      "--no-renames", "--name-only", "-z", "--format=",
+                      "--no-renames", "--name-only", "-z",
+                      "--ignore-submodules=none", "--format=",
                       f"{base}..HEAD", "--", ":/", f":(top,exclude){own}", raw=True)
     return sorted({p.strip("\n") for p in names.split("\0") if p.strip("\n")})
 
