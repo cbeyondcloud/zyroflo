@@ -32,13 +32,17 @@ SHORT = 12
 
 #: The settings a repository could set that change what a diff SAYS: a relative
 #: diff hides a root file from a tree recorded at a subdirectory, no prefix breaks
-#: the `b/` the budget reads, a quoted path is not the path, and a shown
-#: signature puts gpg's lines before a commit's token line (and among the
-#: paths), and a blank context line printed empty (`suppressBlankEmpty`) is not
-#: the ` ` line a reader of the patch expects. Pinned on every log call.
+#: the `b/` the budget reads, a quoted path is not the path, a shown signature
+#: puts gpg's lines before a commit's token line (and among the paths), a blank
+#: context line printed empty (`suppressBlankEmpty`) is not the ` ` line a reader
+#: of the patch expects, and a custom `srcPrefix`/`dstPrefix` or `mnemonicPrefix`
+#: changes the `a/`/`b/` the `diff --git` split relies on. Pinned on every log
+#: call.
 PINNED = ("-c", "diff.relative=false", "-c", "diff.noprefix=false",
           "-c", "core.quotePath=false", "-c", "log.showSignature=false",
-          "-c", "diff.suppressBlankEmpty=false")
+          "-c", "diff.suppressBlankEmpty=false",
+          "-c", "diff.srcPrefix=a/", "-c", "diff.dstPrefix=b/",
+          "-c", "diff.mnemonicPrefix=false")
 
 #: How a patch is forced to show every line: as text even for a file git thinks
 #: binary (or one a `-diff` attribute marks so), and never through a textconv

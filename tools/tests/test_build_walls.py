@@ -307,3 +307,36 @@ def test_a_signature_shown_by_the_repositorys_config_changes_nothing(repo):
 def test_a_log_the_walls_cannot_split_fails_closed(text):
     with pytest.raises(W.trees.WorktreeError, match="could not be read"):
         W._split_commits(text, "TOKEN")
+
+
+# ── prefix-changing config ──────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("key, value", [
+    ("diff.srcPrefix", "src/"),
+    ("diff.dstPrefix", "dst/"),
+    ("diff.mnemonicPrefix", "true"),
+])
+def test_diff_prefix_settings_in_the_repository_change_nothing(repo, key, value):
+    """`diff.srcPrefix`, `diff.dstPrefix` and `diff.mnemonicPrefix` change the
+    `--- a/`, `+++ b/` and `diff --git a/... b/...` lines.  The walls must pin
+    them so the patch parsing is unaffected: same files, same lines, same
+    lockfile exemption as without the setting.
+
+    Without the fix `diff.dstPrefix=dst/` breaks the `diff --git` split on
+    ` b/`, so a lockfile ceases to be exempt and its lines are counted, pushing
+    a commit over the budget when it should be under."""
+    (repo / ".sdlc" / "policy.yml").write_text(
+        "max_lines_per_batch: 50\n", encoding="utf-8")
+    run_id = _run_on_its_tree(repo)
+    _git(repo, "config", key, value)
+    # A lockfile change (60 lines, would be budget_exempt) and a small regular
+    # file (3 lines, well under the 50-line budget). Without correct pinning
+    # the lockfile is not recognised as exempt and the total hits 63 > 50.
+    _commit(repo, "uv.lock",
+            "".join(f"lock-{i}\n" for i in range(60)), "lockfile update")
+    _commit(repo, "src/app.py", "a = 1\nb = 2\nc = 3\n", "small change")
+    problems = W.build_walls(repo, run_id)
+    assert problems == [], (
+        f"expected no problems (lockfile exempt, 3 lines < 50), got: {problems}"
+    )
