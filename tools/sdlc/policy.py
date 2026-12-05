@@ -5331,26 +5331,56 @@ def _git_free_text(arg: str) -> bool:
     return bool(set(letters) & {"m", "F"}) or letters[:1] in ("S", "G")
 
 
+#: The extended header lines git prints between `diff --git` and a file's `---`.
+_FILE_META = ("index ", "old mode ", "new mode ", "deleted file mode ", "new file mode ",
+              "similarity index ", "dissimilarity index ", "rename from ", "rename to ",
+              "copy from ", "copy to ", "Binary files ")
+
+
 def budget(policy: dict, diff_text: str) -> list[str]:
     """Whether one batch is small enough for a human to actually review.
 
     Counts the changed FILES and the added-or-removed lines, minus the exempt
     paths, because a lockfile nobody reads should not push a real change over
     the limit — and the count says what it excluded.
+
+    `build_walls`, at the end of P4, hands this a patch git itself produced:
+    that is the boundary. `guard --diff` and `policy --diff` read a diff the
+    agent wrote, which can say anything, so there it is an honesty aid only.
     """
     files, lines, exempt = [], 0, 0
     current_exempt = False
-    for line in diff_text.splitlines():
-        if line.startswith("+++ ") or line.startswith("--- "):
-            continue
+    # The `--- a/x` and `+++ b/x` headers are skipped only in a file's header
+    # block: `---` straight after `diff --git` and its extended header lines,
+    # `+++` straight after `---`. Anywhere else, `+++ x` is an added `++ x` and
+    # `--- x` a removed `-- x` (T721). No hunk arithmetic: a blank context line
+    # git prints as an empty line (`diff.suppressBlankEmpty`) or an `@@` whose
+    # counts understate its lines cannot make the count lose its place. The
+    # text's start counts as a header block, for a diff with no `diff --git`.
+    header = "meta"
+    # Lines end at a LF only, as git ends them: `splitlines` also breaks at a
+    # bare CR (and other separators) inside an added line, and the text after
+    # one could forge a `diff --git` header naming an exempt file (T721).
+    for line in diff_text.split("\n"):
         if line.startswith("diff --git "):
+            # Never a hunk's line: those start with `+`, `-`, a space or `\`.
+            header = "meta"
             parts = line.split(" b/", 1)
             rel = parts[1].strip() if len(parts) == 2 else ""
             current_exempt = matches(rel, policy["budget_exempt"])
             (files.append(rel) if not current_exempt else None)
             exempt += 1 if current_exempt else 0
             continue
-        if not current_exempt and line[:1] in "+-" and not line.startswith(("+++", "---")):
+        if header == "meta" and line.startswith("--- "):
+            header = "minus"
+            continue
+        if header == "minus" and line.startswith("+++ "):
+            header = ""
+            continue
+        if not (header == "meta" and line.startswith(_FILE_META)):
+            header = ""
+        # `line[:1]` of an empty line is "", which `in` finds in any string (T723).
+        if not current_exempt and line[:1] and line[:1] in "+-":
             lines += 1
 
     problems = []
@@ -5543,8 +5573,10 @@ def main(argv: list[str] | None = None) -> int:
             findings["confinement"] = confinement(policy, target, args.run, args.write)
     if args.diff:
         try:
+            # Bytes, not text mode: text mode turns a bare CR into a LF, which
+            # `budget` reads as a line end (T721).
             findings["budget"] = budget(
-                policy, Path(args.diff).read_text(encoding="utf-8", errors="replace"))
+                policy, Path(args.diff).read_bytes().decode("utf-8", "replace"))
         except OSError as exc:
             print(f"!! {exc}")
             return 2

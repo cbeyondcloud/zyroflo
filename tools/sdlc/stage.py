@@ -1533,6 +1533,19 @@ def verify(target: Path, run_id: str, phase: str, *,
             problems.append(f"{phase} ({stage.name}) wrote {rel} but never recorded "
                             f"it ({record_command(rel)}), so its bytes "
                             f"are not pinned and a yes about them covers nothing")
+    # G6: the build step is where a run's work is committed, so it is where the
+    # walls are asked about what it committed - a protected path in the run's own
+    # commits, or one of them over the batch budget. Asked through `verify`, so
+    # leaving P4 is refused while one is broken and `--force` records the override
+    # the way every other one is recorded. Imported HERE, not at module scope,
+    # because this module is embedded in the emitted ledger check and that bundle
+    # does not carry `build_walls` or the `worktree` it reads: the entry in
+    # `validate.LAZY_OUTSIDE_THE_BUNDLE` says why the check never reaches this.
+    if phase == "P4":
+        from tools.sdlc import build_walls as walls
+
+        problems += [f"{phase} ({stage.name}) committed past a wall: {p}"
+                     for p in walls.build_walls(target, run_id)]
     # Read at EVERY phase rather than owed by one, because a wrong count is a
     # contradiction wherever it is noticed and the documents carrying them
     # accumulate as the run goes: P1's criterion, P2's scope table, P5's

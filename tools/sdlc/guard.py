@@ -232,7 +232,9 @@ def main(argv: list[str] | None = None) -> int:
             if not path.is_file():
                 print(f"!! no diff at {path}")
                 return 2
-            diff_text = path.read_text(encoding="utf-8", errors="replace")
+            # Bytes, not text mode: text mode turns a bare CR into a LF, which
+            # `budget` reads as a line end (T721).
+            diff_text = path.read_bytes().decode("utf-8", "replace")
         if not (args.path or diff_text is not None or args.command
                 or args.remote or args.branch):
             print("!! nothing to judge: pass --path, --diff, --command, or "

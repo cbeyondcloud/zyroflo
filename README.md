@@ -120,6 +120,8 @@ flowchart LR
 
 **G4 is the merge gate — hard in every regime**, and the installed CI check reads it. A profile may make a gate *harder* (a `gates:` block entry such as `G1: hard`), never softer.
 
+**The build walls are checked when `implementation` (P4) ends.** Leaving P4 is refused while the run's own commits since its recorded base (first parent only, so upstream work a merge brings in is not counted; a fast-forward or a rebase onto upstream puts upstream's commits on that line, and they are counted) commit a change to a `protected_paths` file (the run folder's own files aside), or one of them is over `max_files_per_batch` or `max_lines_per_batch` (every line counts, a binary file's or one a `-diff` attribute hides included). Uncommitted and untracked files are not seen. A component the check cannot look at is a problem too. `--force` moves on and records the override in the run's history.
+
 **An organisation's review suppressions (T716).** `policy.yml` may list `org_review_suppress`: exact finding ids an organisation has judged noise. Such an entry silences a review finding only when it is graded below the run's `block_on`, so it changes what a review reports and never whether it may exit; what it silenced, and what it named and did not silence, is printed apart as org-set. It is read only from `policy.yml` and is not in the shipped template. Upgrading: a harness older than T716 refuses a policy carrying the key, so upgrade the harness first; an absent key changes no output. For code built on the harness, `tools.review.loop.suppress_of` now returns a `Suppressions(repository, org)` value instead of a list, and it refuses iteration and truth-testing with `TypeError` so the two lists cannot be merged by accident; `learning.py --audit` now reads `policy.yml` and exits 3 when it cannot (3 wins over 1; the owed lines are still printed). `tools.sdlc.feedback.review_dispositions(target, run_id)` (T717) is new: every finding a run's closed review sessions recorded, as `{finding, source, disposition}` with no path, severity or line.
 
 A gate whose step does not run is never silently lost. On a fresh single-repo install with no graph (`--no-graph`, or the standalone installer) and no deploy command, `sdlc stage --target . --list` prints exactly this:
@@ -292,6 +294,14 @@ python .sdlc/ledger_check.py --ledger --target . --base origin/main
 ```
 
 That file is generated, self-contained, and standard-library only: no harness clone, no packages, no network. Installing the workflow does not *enforce* it — GitHub only requires a check a branch protection rule names, and that grant is the repository owner's to make.
+
+**Turning on separation of duties.** Add one line to `.sdlc/policy.yml` and commit it:
+
+```yaml
+self_approval: forbid
+```
+
+From then on `approve.py` refuses a gate approval whose approver is the change's author: the `--author` you name, else the author of the repository's last commit. An author it cannot tell is a refusal, not a pass. `sdlc policy --target . --validate` checks the file. Approvals recorded under `allow` before the change are not failed by the CI check; it counts them on a non-fatal line.
 
 ## The audit trail
 

@@ -1758,6 +1758,112 @@ def test_too_many_files_is_named_with_the_budget():
     assert len(problems) == 1 and "60 files" in problems[0] and "budget 40" in problems[0]
 
 
+@pytest.mark.parametrize("sign", ["+", "-"])
+def test_a_changed_line_that_looks_like_a_header_is_counted(sign):
+    """Inside a hunk, `+++ x` is an added `++ x` and `--- x` a removed `-- x`:
+    the file headers are only the lines before a file's first `@@`."""
+    text = ("diff --git a/src/f.py b/src/f.py\n--- a/src/f.py\n+++ b/src/f.py\n"
+            "@@ -1,2000 +1,2000 @@\n"
+            + "".join(f"{sign}{sign}{sign} line {i}\n" for i in range(2000)))
+    problems = P.budget(dict(P.DEFAULTS), text)
+    assert len(problems) == 1 and "2000 changed lines" in problems[0], problems
+
+
+def _counted(text: str) -> int:
+    """The changed lines `budget` counts in `text`, read from its sentence."""
+    policy = {**P.DEFAULTS, "max_lines_per_batch": 1, "max_files_per_batch": 0,
+              "budget_exempt": []}
+    found = [re.match(r"(\d+) changed lines", p) for p in P.budget(policy, text)]
+    return next((int(m.group(1)) for m in found if m), 0)
+
+
+def test_an_empty_line_inside_a_hunk_is_a_context_line():
+    """With `diff.suppressBlankEmpty`, git prints a blank context line as an
+    empty line, not a lone space. `budget` must not lose its place there: the
+    `+++ y` lines of the next hunk are added `++ y` lines, not file headers."""
+    text = ("diff --git a/src/f.py b/src/f.py\n--- a/src/f.py\n+++ b/src/f.py\n"
+            "@@ -1,3 +1,3 @@\n a\n\n-b\n+c\n@@ -50,1 +50,101 @@\n x\n"
+            + "".join(f"+++ y{i}\n" for i in range(100)))
+    assert _counted(text) == 102
+
+
+def _git_repo(where: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-c", "user.name=budget", "-c", "user.email=budget@example.invalid",
+         "-c", "core.autocrlf=false", "-C", str(where), *args],
+        check=True, capture_output=True, text=True, encoding="utf-8",
+        timeout=120).stdout
+
+
+_BLANKS = "".join(f"line {i}\n" if i % 3 else "\n" for i in range(60))
+#: name -> (the files before, the files after). Every case's counts must be
+#: git's own `--numstat`, whatever `diff.suppressBlankEmpty` says.
+_REAL_DIFFS = {
+    "blank context lines, then header-like lines in a later hunk": (
+        {"src/a.txt": _BLANKS},
+        {"src/a.txt": _BLANKS.replace("line 2\n", "two\n").replace(
+            "line 50\n", "line 50\n" + "".join(f"++ y{i}\n" for i in range(100)))}),
+    "++ added and -- removed content": (
+        {"src/b.txt": "".join(f"-- old {i}\n" for i in range(30)) + "keep\n\nkept\n"},
+        {"src/b.txt": "keep\n\nkept\n" +"".join(f"++ new {i}\n" for i in range(30))}),
+    "content holding @@ and diff --git": (
+        {"src/c.txt": "start\n\n@@ -1 +1 @@\n\nend\n"},
+        {"src/c.txt": "start\n\n@@ -9 +9 @@\ndiff --git a/uv.lock b/uv.lock\n"
+                      "--- a/uv.lock\n+++ b/uv.lock\n\nend\n"}),
+    "no trailing newline": (
+        {"src/d.txt": "one\n\ntwo"},
+        {"src/d.txt": "one\n\n+++ three\n--- four"}),
+    "several hunks and several files": (
+        {"src/e.txt": _BLANKS, "src/f.txt": _BLANKS, "src/g.txt": "gone\n\n-- x\n"},
+        {"src/e.txt": _BLANKS.replace("line 1\n", "\n").replace("line 40\n", "--- forty\n"),
+         "src/f.txt": _BLANKS.replace("line 20\n", "+++ twenty\n\n\n"),
+         "src/h.txt": "\n\n++ new\n\n"}),
+}
+
+
+@pytest.mark.parametrize("suppress", ["false", "true"])
+@pytest.mark.parametrize("case", sorted(_REAL_DIFFS))
+def test_budget_counts_what_git_numstat_counts(tmp_path, case, suppress):
+    """`budget` reads git's patch, and must count exactly the lines git's own
+    `--numstat` does, however the repository sets `diff.suppressBlankEmpty`."""
+    before, after = _REAL_DIFFS[case]
+    _git_repo(tmp_path, "init", "-q")
+    for files in (before, after):
+        for rel in set(before) | set(after):
+            path = tmp_path / rel
+            if rel in files:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(files[rel].encode("utf-8"))
+            elif path.exists():
+                path.unlink()
+        _git_repo(tmp_path, "add", "-A")
+        _git_repo(tmp_path, "commit", "-q", "--allow-empty", "-m", "step")
+    numstat = _git_repo(tmp_path, "show", "--numstat", "--format=", "HEAD")
+    expected = sum(int(a) + int(d) for a, d, _ in
+                   (row.split("\t", 2) for row in numstat.splitlines() if row))
+    patch = _git_repo(tmp_path, "-c", f"diff.suppressBlankEmpty={suppress}", "show",
+                      "-p", "--text", "--no-color", "--format=", "HEAD")
+    if suppress == "true":
+        assert "\n\n" in patch, "the case must print an empty context line"
+    assert _counted(patch) == expected
+
+
+def _forged_lockfile_diff() -> bytes:
+    """One added line holding a bare CR and a forged header for an exempt
+    lockfile, then 1600 lines git would count as `src/a.py`'s."""
+    return ("diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n"
+            "@@ -0,0 +1,1601 @@\n+x\rdiff --git a/uv.lock b/uv.lock\n"
+            + "".join(f"+line {i}\n" for i in range(1600))).encode("utf-8")
+
+
+def test_a_diff_file_with_a_bare_cr_cannot_forge_an_exempt_header(repo, tmp_path, capsys):
+    """Text-mode reading turned the bare CR into a LF before `budget` saw it."""
+    diff = tmp_path / "change.diff"
+    diff.write_bytes(_forged_lockfile_diff())
+    assert P.main(["--target", str(repo), "--diff", str(diff)]) == 1
+    assert "1601 changed lines" in capsys.readouterr().out
+
+
 def test_too_many_lines_is_named_separately():
     problems = P.budget(dict(P.DEFAULTS), _diff(3, 800))
     assert len(problems) == 1 and "2400 changed lines" in problems[0]
