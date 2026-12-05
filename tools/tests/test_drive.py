@@ -1960,7 +1960,8 @@ def test_a_bare_name_the_spawn_cannot_find_is_refused_by_the_plan(
                 "--plan applied a Windows search rule where its reason does "
                 "not exist")
         return
-    assert shutil.which(name), "the fixture put nothing on PATH"
+    # Not `shutil.which`: its Windows search differs by Python release (T727).
+    assert D.shell_finds(name), "the fixture put nothing on PATH"
     said = D.command_problem(name)
     assert said, "--plan cleared a runner the spawn cannot even find"
     assert "appends only '.exe'" in said, said
@@ -1997,7 +1998,7 @@ def test_a_ps1_spelled_outright_is_refused_rather_than_cleared(
             "--plan applied the Windows image rule where its reason does not "
             "exist, and refused a file POSIX rules say is launchable")
         return
-    assert shutil.which("w143ps.ps1"), "the fixture put nothing on PATH"
+    assert D.spawn_opens("w143ps.ps1"), "the fixture put nothing on PATH"
     said = D.command_problem("w143ps.ps1")
     assert said, "--plan cleared a runner CreateProcess answers 193 for"
     assert "not a Windows executable image" in said, said
@@ -2019,7 +2020,7 @@ def test_a_runner_that_could_not_be_read_is_refused_rather_than_guessed(
     reader to the wrong file.
     """
     monkeypatch.setattr(D, "os", _AsWindows())
-    monkeypatch.setattr(D.shutil, "which", lambda program, *a, **k: str(tmp_path))
+    monkeypatch.setattr(D, "spawn_opens", lambda program: str(tmp_path))
     said = D.command_problem("w143unreadable")
     assert "could not be read" in said, said
 
@@ -2084,9 +2085,9 @@ def test_a_com_beside_a_suffixless_spelling_is_refused_rather_than_cleared(
         code, out = D.spawn(f'"{spelled}" x', "line one\nline two", tmp_path)
         assert smoke.did_not_start(code, out) and said in out, out
         return
-    assert shutil.which(spelled), (
-        "which() no longer resolves this - the premise is gone, not the bug")
-    assert D.executable_image(shutil.which(spelled)) is True, (
+    assert D.shell_finds(spelled), (
+        "a shell no longer resolves this - the premise is gone, not the bug")
+    assert D.executable_image(D.shell_finds(spelled)) is True, (
         "the payload is not an image, so the image half would refuse it and "
         "this would pass for the wrong reason")
     said = D.command_problem(spelled)
@@ -2137,6 +2138,66 @@ def test_the_one_suffix_the_spawn_does_append_to_a_path_is_still_cleared(
         "a path with no extension")
     code, out = D.spawn(f'"{spelled}" {args}', "line one\nline two", tmp_path)
     assert not smoke.did_not_start(code, out), out
+
+
+#: The Windows shapes whose verdict moved with the Python release, keyed by
+#: LABEL for the reason `SHIMS` is. The value is (the file written, the
+#: spelling `--plan` is given - `{dir}` is the file's folder, and a spelling
+#: without it is looked up on PATH - whether the file is an image, and a
+#: phrase of the verdict, `""` for cleared).
+WHICH_DEPENDENT = {
+    "a suffixless image named bare, which the spawn cannot find":
+        ("w719find", "w719find", True, "appends only '.exe'"),
+    "a .ps1 named bare, which the spawn finds and cannot launch":
+        ("w719ps.ps1", "w719ps.ps1", False, "not a Windows executable image"),
+    "a .COM beside a suffixless path, which the spawn cannot find":
+        ("w719plain.COM", "{dir}/w719plain", True, "appends only '.exe'"),
+    "an .exe beside a suffixless path, which the spawn appends and starts":
+        ("w719only.exe", "{dir}/w719only", True, ""),
+    "an extensionless image spelled outright, which starts":
+        ("w719bare", "{dir}/w719bare", True, ""),
+}
+
+
+@pytest.mark.parametrize("label", sorted(WHICH_DEPENDENT))
+def test_the_windows_verdict_does_not_ask_the_python_release(
+        label, tmp_path, monkeypatch):
+    """**T719's regression test, and the platform is INJECTED** (as for the
+    could-not-be-read test above), so CI's Linux job runs the Windows rule
+    too: this never spawns, and the file system is the only real fact left.
+
+    `shutil.which` changed its Windows search twice. 3.11 never tries the bare
+    name and never applies `PATHEXT` to a path; the early 3.12 releases try
+    both; 3.14 tries the bare name only where its suffix is in `PATHEXT`. The
+    rule borrowed `which`, so its verdict moved with the interpreter: on 3.11
+    it REFUSED `w719only` (CreateProcess appends `.exe` and it starts) and on
+    3.14 it refused an extensionless image spelled outright, which also
+    starts - over-refusals, the dangerous direction. Four tests above failed
+    on 3.11.15 and three on 3.14.5, on a clean main, measured.
+
+    So `which` is poisoned here: the Windows verdict must come from the
+    spawn's own search, whatever release runs it.
+    """
+    written, spelling, image, verdict = WHICH_DEPENDENT[label]
+    payload = tmp_path / written
+    if image:
+        payload.write_bytes(IMAGE_BYTES)
+    else:
+        payload.write_text("exit 5\r\n", encoding="ascii")
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("PATHEXT", ".COM;.EXE;.BAT;.CMD;.VBS;.JS")
+    monkeypatch.setattr(D, "os", _AsWindows())
+
+    def poisoned(*_args, **_kwargs):
+        raise AssertionError("the Windows verdict asked shutil.which, whose "
+                             "answer depends on the Python release")
+
+    monkeypatch.setattr(D.shutil, "which", poisoned)
+    said = D.command_problem(spelling.format(dir=tmp_path))
+    if verdict:
+        assert verdict in said, said
+    else:
+        assert said == "", f"--plan refused a runner that starts: {said!r}"
 
 
 def test_a_cmd_spelled_outright_is_refused_for_the_prompt_not_for_the_launch(

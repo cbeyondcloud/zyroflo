@@ -867,15 +867,52 @@ def spawn_opens(program: str) -> str | None:
     yes and the raw spawn answered `[WinError 2]`. Measured twice. The
     separator branch is therefore built out of the two things CreateProcess
     does, not borrowed from a function that does five more.
+
+    **Nor the bare half (T727).** `which`'s Windows search is not one search:
+    3.11 never tries the bare name, the early 3.12 releases do, and 3.14 does
+    only where its suffix is in `PATHEXT`. `which('x.ps1')` found the script
+    on one release and nothing on the next, so the verdict moved with the
+    interpreter. Both halves now search for exactly the names CreateProcess
+    tries, in `_first_file`.
     """
-    if os.sep in program or (os.altsep and os.altsep in program):
-        if Path(program).is_file():
-            return program
-        appended = program + ".exe"
-        if not Path(program).suffix and Path(appended).is_file():
-            return appended
-        return None
-    return shutil.which(program if Path(program).suffix else program + ".exe")
+    suffixed = bool(Path(program).suffix)
+    if _has_directory(program):
+        names = [program] if suffixed else [program, program + ".exe"]
+    else:
+        names = [program if suffixed else program + ".exe"]
+    return _first_file(program, names)
+
+
+def shell_finds(program: str) -> str | None:
+    """The file a shell would resolve `program` to - the name itself, then
+    each `PATHEXT` suffix - or None. **Only for the wording of a refusal**:
+    it tells "not there at all" from "there, under a name the spawn never
+    tries". It was `shutil.which`, and T727 is why it is not (`spawn_opens`).
+    """
+    pathext = os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD"
+    return _first_file(program, [program] + [
+        program + ext for ext in pathext.split(os.pathsep) if ext])
+
+
+def _has_directory(program: str) -> bool:
+    return os.sep in program or bool(os.altsep and os.altsep in program)
+
+
+def _first_file(program: str, names: list[str]) -> str | None:
+    """The first of `names` that is a file: opened as spelled when `program`
+    carries a directory, else looked for in the current directory and then
+    each PATH entry, folder by folder - the order `which` searched in."""
+    if _has_directory(program):
+        folders = [""]
+    else:
+        path = os.environ.get("PATH", "")
+        folders = [os.curdir] + [d for d in path.split(os.pathsep) if d]
+    for folder in folders:
+        for name in names:
+            candidate = os.path.join(folder, name) if folder else name
+            if Path(candidate).is_file():
+                return candidate
+    return None
 
 
 def executable_image(path: str) -> bool | None:
@@ -972,18 +1009,20 @@ def command_problem(command: str) -> str:
     if not argv:
         return "its command is empty, so there is nothing to run"
     program = argv[0]
-    # `which` answers both shapes - an absolute path and a bare name -
-    # and it is the ACCURATE question: it checks the execute bit, where
-    # `Path.is_file` would call a non-executable file runnable. Measured
-    # before this line was written that way.
-    resolved = shutil.which(program)
-    if not resolved:
-        return (f"{program!r} is not on PATH, so the spawn would answer "
-                f"'did not start' rather than running the phase")
+    not_on_path = (f"{program!r} is not on PATH, so the spawn would answer "
+                   f"'did not start' rather than running the phase")
     if os.name != "nt":
-        return ""
+        # `which` answers both shapes - an absolute path and a bare name -
+        # and it is the ACCURATE question here: it checks the execute bit,
+        # where `Path.is_file` would call a non-executable file runnable.
+        # Measured before this line was written that way. Not on Windows,
+        # where its search differs by Python release (T727, `spawn_opens`).
+        return "" if shutil.which(program) else not_on_path
     opens = spawn_opens(program)
     if not opens:
+        resolved = shell_finds(program)
+        if not resolved:
+            return not_on_path
         return (f"{program!r} resolves to {Path(resolved).name}, which the "
                 f"spawn cannot even find: PATHEXT is a cmd.exe list and "
                 f"CreateProcess consults none of it - it appends only '.exe' "
