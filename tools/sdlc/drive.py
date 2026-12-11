@@ -888,10 +888,14 @@ def shell_finds(program: str) -> str | None:
     each `PATHEXT` suffix - or None. **Only for the wording of a refusal**:
     it tells "not there at all" from "there, under a name the spawn never
     tries". It was `shutil.which`, and T727 is why it is not (`spawn_opens`).
+
+    `PATHEXT` is a Windows variable, `;`-separated wherever this runs, so it
+    is not split on `os.pathsep`: that is the host's PATH separator, `:` where
+    CI's Linux job injects the Windows platform (T728).
     """
     pathext = os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD"
     return _first_file(program, [program] + [
-        program + ext for ext in pathext.split(os.pathsep) if ext])
+        program + ext for ext in pathext.split(";") if ext])
 
 
 def _has_directory(program: str) -> bool:
