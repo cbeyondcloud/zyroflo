@@ -1320,6 +1320,11 @@ def apply_signed(target: Path, run_id: str, entry: dict, author: str | None = No
     what this repository would record now. Whose key signed it is the caller's
     question: as with `verify_signatures`, the public key travels with the entry.
 
+    **A redelivery** of an entry already at its place in the chain returns it and
+    writes nothing. That check comes after the refusals `record` makes, so a
+    redelivery to a run since closed is `terminal-run` (not stale, nothing written):
+    a caller that delivers at least once should look for the hash first.
+
     Then it does what `record` does after its checks: the feedback capture, the
     line, `gate_decided` and the status move. **What it checks read-only before the
     capture, and what it cannot:** the capture's own refusal of a gate row it cannot
