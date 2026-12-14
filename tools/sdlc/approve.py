@@ -43,7 +43,7 @@ import json
 import os
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -517,6 +517,31 @@ def signature_problem(entry: dict, Envelope, Key) -> str:
     return ""
 
 
+def _rebuilt_signature(block: dict, Envelope, Key) -> dict:
+    """The signature block `sign_entry` would write, rebuilt from `block`'s own parsed
+    envelope and key (T714 review). `canonical_payload` excludes `signature`, so the
+    hash and the DSSE payload cover NOTHING inside the block: an extra nested in `dsse`
+    or `public_key`, or a pad beside the keyid, would ride along unhashed and unsigned.
+    Re-serialising the parsed objects keeps only the envelope, the public key and the
+    keyid - `apply_signed` refuses a block that does not canonicalise back to this, and
+    writes the rebuilt one. Deepcopied because `from_dict` pops what it reads and the
+    entry is written afterwards (as `signature_problem`'s own copies guard against).
+
+    securesystemslib round-trips any field it does not recognise (`unrecognized_fields`
+    on the key and on each signature, and the raw `keyval` map), so those are stripped
+    at every level - a smuggle nested in the key, its keyval or a signature does not
+    survive, not only a top-level one. For a clean block this is the identity: clean
+    `keyval` is exactly `{"public": ...}` and clean unrecognized fields are empty."""
+    key = Key.from_dict(block["keyid"], copy.deepcopy(block["public_key"]))
+    envelope = Envelope.from_dict(copy.deepcopy(block["dsse"]))
+    key.unrecognized_fields.clear()
+    key.keyval = {"public": key.keyval["public"]}
+    sigs = envelope.signatures
+    for sig in (sigs.values() if isinstance(sigs, dict) else sigs):
+        sig.unrecognized_fields.clear()
+    return {"dsse": envelope.to_dict(), "public_key": key.to_dict(), "keyid": key.keyid}
+
+
 #: Where an entry's `author` came from (T707). `flag`: the caller named it (`--author`,
 #: or `append_entry(author=...)`); `git-head`: the HEAD commit's author email, which is
 #: what `record` judges when nothing was named; `none`: there was no value to record.
@@ -916,6 +941,15 @@ REFUSAL_CODES = (
 #: are typed here; these arrive from another machine, so they are bounded.
 APPLIED_NOTES_MAX = 2000
 
+#: How far past `_now()` an applied decision's `at` may sit (T714 review). A decision
+#: SIGNED elsewhere and delivered here cannot have been taken in the future, so a
+#: timestamp beyond a few minutes of clock skew is a bad envelope, not a late delivery.
+#: Only the future is bounded: the past has no unambiguous floor here (a run need not
+#: have halted, so the gate-waiting instant is not always known, and any fixed age cap
+#: would reject a legitimately delayed delivery), and the reported hole was a FUTURE
+#: `at` accepted - so the one side the signal is clear on is the one that is bounded.
+AT_FUTURE_SKEW = timedelta(minutes=5)
+
 #: The keys `sign_entry` writes, and the only ones a signature block may hold.
 SIGNATURE_KEYS = frozenset({"dsse", "public_key", "keyid"})
 
@@ -924,8 +958,9 @@ class ApplyRefused(RuntimeError):
     """`apply_signed` refused an entry (T714). Nothing was written, except where a
     code says otherwise (`capture-failed`, and `prev-moved` or `chain-unreadable`
     when found on the re-read after the capture: the feedback rows the capture wrote
-    stand, as `record`'s do when it refuses there; no ledger line, event or status
-    move is written).
+    stand AND `state.json`'s artifacts stay re-pinned to the bytes the human accepted
+    (`feedback.repin`), as `record`'s do when it refuses there; no ledger line, event
+    or status move is written).
 
     `code` is one of `REFUSAL_CODES`; `stale` is derived from it - True exactly for
     `STALE_CODES`, when the decision is about a state that has moved, and a fresh
@@ -1314,6 +1349,14 @@ def apply_signed(target: Path, run_id: str, entry: dict, author: str | None = No
     if not isinstance(entry.get("at"), str) or not _instant(entry["at"]):
         raise ApplyRefused("bad-at", f"`at` must be a UTC instant to the second, as "
                                      f"{_now()!r} is, not {entry.get('at')!r}")
+    # `_instant` checks the FORM; this checks the VALUE. A well-formed `at` far in the
+    # future (the reported hole accepted `2999-01-01...`) is a bad envelope: a decision
+    # signed elsewhere cannot have been taken after now. See `AT_FUTURE_SKEW`.
+    skew_limit = datetime.fromisoformat(_now()) + AT_FUTURE_SKEW
+    if datetime.fromisoformat(entry["at"]) > skew_limit:
+        raise ApplyRefused("bad-at", f"`at` {entry['at']!r} is after now - a decision "
+                                     f"cannot have been signed in the future (beyond "
+                                     f"{AT_FUTURE_SKEW} of clock skew)")
     if not isinstance(entry.get("notes"), str) or len(entry["notes"]) > APPLIED_NOTES_MAX:
         raise ApplyRefused("bad-notes", f"`notes` is text of at most "
                                         f"{APPLIED_NOTES_MAX} characters")
@@ -1337,6 +1380,25 @@ def apply_signed(target: Path, run_id: str, entry: dict, author: str | None = No
                                             f"{', '.join(sorted(SIGNATURE_KEYS))}")
     if why := signature_problem(entry, Envelope, Key):
         raise ApplyRefused("bad-signature", why)
+    # The envelope verifies, but `canonical_payload` excludes `signature`, so bytes
+    # NESTED in the block are covered by neither the hash nor the DSSE payload. Rebuild
+    # the block from its own parsed envelope and key: anything that is not the envelope,
+    # the public key or the keyid does not survive, so smuggled extras are refused here
+    # and the line that gets written is the rebuilt one.
+    rebuilt = _rebuilt_signature(block, Envelope, Key)
+    if _canon(rebuilt) != _canon(block):
+        raise ApplyRefused("bad-signature",
+                           "the signature block carries bytes beyond the envelope, "
+                           "public key and keyid, which nothing here hashes or signs")
+    entry = {**entry, "signature": rebuilt}
+    # A consumer that delivers at least once may apply the same entry twice. If this
+    # exact line (its rebuilt bytes included) is already in the chain, a repeat is a
+    # no-op: return it with no second feedback row, event or status move. A line that
+    # shares its hash but not its bytes is a DIFFERENT decision (the signature is
+    # outside the hash) and falls through to the checks below, which refuse it.
+    for stored in ctx["chain"]:
+        if stored.get("hash") == entry["hash"] and _canon(stored) == _canon(entry):
+            return entry
     if entry["prev"] != fresh["prev"]:
         raise ApplyRefused("prev-moved",
                            f"the entry links to {entry['prev']!r}, and the chain's tip "

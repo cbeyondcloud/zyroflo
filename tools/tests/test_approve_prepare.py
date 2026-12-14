@@ -660,3 +660,101 @@ def test_no_verifier_is_refused_not_stale(repo, key, monkeypatch):
     _no_signing_here(monkeypatch)
     monkeypatch.setitem(sys.modules, "securesystemslib.dsse", None)
     _refused(repo, rid, entry, "no-verifier", False)
+
+
+# ── review round 2 ───────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("where", ["dsse", "public_key", "pad"])
+def test_a_signature_extra_nested_beyond_the_envelope_is_refused(repo, key, monkeypatch,
+                                                                 where):
+    """`canonical_payload` excludes `signature`, so bytes nested INSIDE the block are
+    covered by neither the hash nor the DSSE payload. A smuggled extra - a key inside
+    `dsse` or `public_key`, or a megabytes-long pad - verifies under the old top-level
+    key check and used to be appended as delivered. It must be refused `bad-signature`
+    with nothing written: the block is rebuilt from its own parsed envelope and key."""
+    rid = _run(repo)
+    entry = _decide(A.prepare(repo, rid, "G3"), _signer(key))
+    if where == "dsse":
+        entry["signature"]["dsse"]["x"] = "unhashed"
+    elif where == "public_key":
+        entry["signature"]["public_key"]["unlocks"] = "nothing"
+    else:
+        entry["signature"]["public_key"]["pad"] = "A" * (5 * 1024 * 1024)
+    _no_signing_here(monkeypatch)
+    _refused(repo, rid, entry, "bad-signature", False)
+
+
+def test_a_clean_delivery_appends_the_rebuilt_block_byte_for_byte(repo, key, monkeypatch):
+    """The rebuild is identity for a clean block: a clean delivery still appends a line
+    byte-identical to what was sent, so the rebuild refuses smuggling without touching
+    an honest signature."""
+    rid = _run(repo)
+    entry = _decide(A.prepare(repo, rid, "G3"), _signer(key))
+    sent = json.loads(json.dumps(entry))
+    _no_signing_here(monkeypatch)
+    applied = A.apply_signed(repo, rid, entry)
+    assert applied == sent, "the rebuild changed a clean block"
+    line = A.approvals_path(repo, rid).read_text(encoding="utf-8").strip()
+    assert line == json.dumps(sent, sort_keys=True, ensure_ascii=False)
+
+
+def test_applying_the_identical_entry_again_is_idempotent(repo, key, monkeypatch):
+    """Delivery is at-least-once, so the same signed line may arrive twice. The second
+    time is a no-op: no second ledger line, feedback row, event or status move."""
+    rid = _run(repo)
+    entry = _decide(A.prepare(repo, rid, "G3"), _signer(key))
+    _no_signing_here(monkeypatch)
+    first = A.apply_signed(repo, rid, entry)
+    ledger_after = A.approvals_path(repo, rid).read_bytes()
+    events_after = [e for e in E.read(repo, rid) if e.get("event") == E.GATE_DECIDED]
+    rows_after = [r for r in F.read(repo, rid) if r.get("kind") == "gate"]
+    status_after = L.load(repo, rid)["status"]
+
+    again = A.apply_signed(repo, rid, json.loads(json.dumps(entry)))
+    assert again == first
+    assert A.approvals_path(repo, rid).read_bytes() == ledger_after, "a second line"
+    assert [e for e in E.read(repo, rid)
+            if e.get("event") == E.GATE_DECIDED] == events_after, "a second event"
+    assert [r for r in F.read(repo, rid)
+            if r.get("kind") == "gate"] == rows_after, "a second feedback row"
+    assert L.load(repo, rid)["status"] == status_after
+
+
+def test_a_different_entry_sharing_a_hash_is_not_idempotent(repo, key, tmp_path,
+                                                            monkeypatch):
+    """The hash does not cover the signature, so re-signing the same fields with another
+    key gives an entry of the SAME hash and DIFFERENT bytes. It is not the applied line,
+    so it is refused (its `prev` is now behind the tip), never silently taken as a
+    repeat."""
+    rid = _run(repo)
+    entry = _decide(A.prepare(repo, rid, "G3"), _signer(key))
+    other = {k: v for k, v in entry.items() if k != "signature"}
+    other["signature"] = A.sign_entry(other, _signer(_key(tmp_path / "second.pem")))
+    assert other["hash"] == entry["hash"] and other["signature"] != entry["signature"]
+    _no_signing_here(monkeypatch)
+    A.apply_signed(repo, rid, entry)
+    before = A.approvals_path(repo, rid).read_bytes()
+    with pytest.raises(A.ApplyRefused) as caught:
+        A.apply_signed(repo, rid, other)
+    assert (caught.value.code, caught.value.stale) == ("prev-moved", True)
+    assert A.approvals_path(repo, rid).read_bytes() == before
+    assert len([r for r in F.read(repo, rid) if r.get("kind") == "gate"]) == 1
+
+
+def test_an_at_far_in_the_future_is_refused_and_near_now_applies(repo, key, monkeypatch):
+    """`_instant` checks the form; a far-future `at` is well-formed but cannot be when a
+    decision was signed. Beyond `AT_FUTURE_SKEW` is `bad-at` (not stale); within it, a
+    delivery whose clock is a touch ahead still applies."""
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+
+    rid = _run(repo)
+    prepared = A.prepare(repo, rid, "G3")
+    now = _dt.now(_tz.utc)
+    far = (now + _td(hours=1)).isoformat(timespec="seconds")
+    near = (now + _td(minutes=1)).isoformat(timespec="seconds")
+    future = _resign({**_decide(prepared, _signer(key)), "at": far}, _signer(key))
+    within = _resign({**_decide(prepared, _signer(key)), "at": near}, _signer(key))
+    _no_signing_here(monkeypatch)
+    _refused(repo, rid, future, "bad-at", False)
+    assert A.apply_signed(repo, rid, within)["at"] == near

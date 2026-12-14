@@ -824,9 +824,11 @@ LAZY_OUTSIDE_THE_BUNDLE: dict[str, str] = {
              "of which the loader below carries",
     "guard": "intake fences instruction-shaped spec bodies through the "
              "guardrail door. The ledger check parses no specifications",
-    "feedback": "approve.record captures what a human edited before approving. "
-                "The ledger check VERIFIES approvals and records none, and "
-                "feedback imports tools.review.hitl at module level",
+    "feedback": "approve.record captures what a human edited before approving, and "
+                "approve._prepared (behind prepare and apply_signed) re-pins the same "
+                "edits to report what a gate WOULD pin - both import feedback lazily. "
+                "The ledger check VERIFIES approvals and records none, and feedback "
+                "imports tools.review.hitl at module level",
 }
 
 
