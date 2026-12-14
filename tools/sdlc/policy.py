@@ -213,6 +213,25 @@ DEFAULTS: dict = {
     # store. The local ledger is untouched either way - this is about what leaves
     # the repository, not what the chain records.
     "identity": "email",
+    # T716: finding ids an ORGANISATION has judged noise, silenced in review
+    # beside the repository's own `review_suppress` (read together through
+    # `review.loop.suppress_of`, and reported apart as org-set). Exact ids, never
+    # patterns, and never `(unnamed)`. Two rules make it a constitution key at
+    # all, and both are the owner's sign-off on the design:
+    #   - POLICY-ONLY. No profile key reads it or un-suppresses an entry, so a
+    #     run cannot loosen review by editing the file that configures it; and
+    #     this file is in `protected_paths`, so a run cannot write it either.
+    #   - IT NEVER MOVES A GATE. An entry silences an occurrence only when that
+    #     occurrence carries a legal severity outside the run's RESOLVED
+    #     `block_on` (profile, regime and `block_on_floor` together). Ungraded,
+    #     or at a blocking severity, it still fires, and the verdict says why.
+    # So its strictness order is `budget_exempt`'s: a SUBSET is at least as
+    # strict (fewer names, less silenced), never `required_gates`' superset.
+    # Not in the shipped `sdlc_templates/policy.yml`, deliberately and as T712
+    # did: a changed template stages `.sdlc/policy.yml.new` on every existing
+    # install. A policy carrying it is refused by a harness older than T716, so
+    # upgrade the harness first.
+    "org_review_suppress": [],
 }
 
 #: Where the constitution may live, in the order the resolver looks. `sdlc/` is
@@ -590,6 +609,8 @@ def validate(doc: dict, name: str = POLICY_NAME) -> list[str]:
                     isinstance(v, str) and v.strip() for v in value):
                 problems.append(f"{key} must be a list of names - empty means "
                                 f"no floor")
+    if "org_review_suppress" in doc:
+        problems += org_suppress_problems(doc["org_review_suppress"])
     if "require_conformance" in doc and doc["require_conformance"] not in (
             True, False, "true", "false"):
         problems.append(f"require_conformance: {doc['require_conformance']!r} - "
@@ -628,6 +649,54 @@ def validate(doc: dict, name: str = POLICY_NAME) -> list[str]:
         problems.append("push_branch_prefix is empty - every branch would then be a "
                         "legal push target, which is the opposite of the rule")
     return [f"{name}: {p}" for p in problems]
+
+
+#: What the review loop names a finding that carries no id. As an org-wide
+#: suppression it would silence every unnamed finding in every repository.
+UNNAMED_FINDING = "(unnamed)"
+
+#: Characters that make an entry LOOK like a pattern. Matching is exact, so a
+#: wildcard here would silence nothing while reading as if it silenced a family.
+GLOB_CHARACTERS = "*?["
+
+
+def org_suppress_problems(value) -> list[str]:
+    """Why `org_review_suppress` cannot be read, each entry by name (T716).
+
+    A list of exact finding ids. Blank, globbed or `(unnamed)` entries are
+    refused rather than skipped: each would sit in the constitution looking like
+    a decision. A duplicate is read once and not refused, as `review_suppress`.
+    """
+    if not isinstance(value, list):
+        return ["org_review_suppress must be a list of finding ids - empty means "
+                "the organisation silences nothing"]
+    problems = []
+    for entry in value:
+        if not isinstance(entry, str) or not entry.strip():
+            problems.append(f"org_review_suppress: {entry!r} is blank or not text - "
+                            f"an entry that names no finding silences nothing")
+        elif any(c in entry for c in GLOB_CHARACTERS):
+            problems.append(f"org_review_suppress: {entry!r} carries a glob "
+                            f"character ({' '.join(GLOB_CHARACTERS)}) - matching is "
+                            f"exact, so a pattern would only look like a wildcard; "
+                            f"name each finding id")
+        elif entry.strip().casefold() == UNNAMED_FINDING:
+            problems.append(f"org_review_suppress: {entry.strip()!r} is the name "
+                            f"the review loop gives every finding with no id "
+                            f"{UNNAMED_FINDING!r} (in any case) - as an org-wide "
+                            f"entry it would read as silencing all of them")
+        elif other := [c for c in entry
+                       if unicodedata.category(c).startswith("C")]:
+            # Review Low 4: Unicode's "Other" - controls, format characters
+            # (zero-width, bidi overrides, the BOM, tags), surrogates, private
+            # use, unassigned. Each makes an id render as something it is not,
+            # so the entry a person reads is not the entry the loop matches.
+            named = ", ".join(dict.fromkeys(
+                f"U+{ord(c):04X} ({unicodedata.category(c)})" for c in other))
+            problems.append(f"org_review_suppress: {entry!r} carries {named} - an "
+                            f"invisible or control character makes an id read as "
+                            f"another; write the id in printable characters")
+    return problems
 
 
 def worktrees_root_problem(value: str) -> str:
@@ -5262,26 +5331,56 @@ def _git_free_text(arg: str) -> bool:
     return bool(set(letters) & {"m", "F"}) or letters[:1] in ("S", "G")
 
 
+#: The extended header lines git prints between `diff --git` and a file's `---`.
+_FILE_META = ("index ", "old mode ", "new mode ", "deleted file mode ", "new file mode ",
+              "similarity index ", "dissimilarity index ", "rename from ", "rename to ",
+              "copy from ", "copy to ", "Binary files ")
+
+
 def budget(policy: dict, diff_text: str) -> list[str]:
     """Whether one batch is small enough for a human to actually review.
 
     Counts the changed FILES and the added-or-removed lines, minus the exempt
     paths, because a lockfile nobody reads should not push a real change over
     the limit — and the count says what it excluded.
+
+    `build_walls`, at the end of P4, hands this a patch git itself produced:
+    that is the boundary. `guard --diff` and `policy --diff` read a diff the
+    agent wrote, which can say anything, so there it is an honesty aid only.
     """
     files, lines, exempt = [], 0, 0
     current_exempt = False
-    for line in diff_text.splitlines():
-        if line.startswith("+++ ") or line.startswith("--- "):
-            continue
+    # The `--- a/x` and `+++ b/x` headers are skipped only in a file's header
+    # block: `---` straight after `diff --git` and its extended header lines,
+    # `+++` straight after `---`. Anywhere else, `+++ x` is an added `++ x` and
+    # `--- x` a removed `-- x` (T721). No hunk arithmetic: a blank context line
+    # git prints as an empty line (`diff.suppressBlankEmpty`) or an `@@` whose
+    # counts understate its lines cannot make the count lose its place. The
+    # text's start counts as a header block, for a diff with no `diff --git`.
+    header = "meta"
+    # Lines end at a LF only, as git ends them: `splitlines` also breaks at a
+    # bare CR (and other separators) inside an added line, and the text after
+    # one could forge a `diff --git` header naming an exempt file (T721).
+    for line in diff_text.split("\n"):
         if line.startswith("diff --git "):
+            # Never a hunk's line: those start with `+`, `-`, a space or `\`.
+            header = "meta"
             parts = line.split(" b/", 1)
             rel = parts[1].strip() if len(parts) == 2 else ""
             current_exempt = matches(rel, policy["budget_exempt"])
             (files.append(rel) if not current_exempt else None)
             exempt += 1 if current_exempt else 0
             continue
-        if not current_exempt and line[:1] in "+-" and not line.startswith(("+++", "---")):
+        if header == "meta" and line.startswith("--- "):
+            header = "minus"
+            continue
+        if header == "minus" and line.startswith("+++ "):
+            header = ""
+            continue
+        if not (header == "meta" and line.startswith(_FILE_META)):
+            header = ""
+        # `line[:1]` of an empty line is "", which `in` finds in any string (T723).
+        if not current_exempt and line[:1] and line[:1] in "+-":
             lines += 1
 
     problems = []
@@ -5474,8 +5573,10 @@ def main(argv: list[str] | None = None) -> int:
             findings["confinement"] = confinement(policy, target, args.run, args.write)
     if args.diff:
         try:
+            # Bytes, not text mode: text mode turns a bare CR into a LF, which
+            # `budget` reads as a line end (T721).
             findings["budget"] = budget(
-                policy, Path(args.diff).read_text(encoding="utf-8", errors="replace"))
+                policy, Path(args.diff).read_bytes().decode("utf-8", "replace"))
         except OSError as exc:
             print(f"!! {exc}")
             return 2
@@ -5514,6 +5615,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  !! [{group}] {row}")
     for limit in profile_limits(target):
         print(f"  .. [not checked] {limit}")
+    if args.validate and profile_list(target, "org_review_suppress") is not None:
+        # T716, review Low 5: condition 1 makes the profile's copy inert, and an
+        # inert line that reads like a control is worth one sentence. A note, not
+        # a refusal: the exit code is the policy's verdict, and this changes none.
+        print("  .. [note] the profile carries org_review_suppress, which is read "
+              "only from policy.yml - the profile's value silences nothing")
     if problems:
         print(f"REFUSED - {len(problems)} policy problem(s).")
         return 1

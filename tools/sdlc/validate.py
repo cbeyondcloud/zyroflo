@@ -811,6 +811,13 @@ LAZY_OUTSIDE_THE_BUNDLE: dict[str, str] = {
                 "review at the base checkout. The ledger check renders no "
                 "prompt - it reads approvals - and worktree reaches "
                 "tools.cli, which the loader below does not carry",
+    "build_walls": "G6 (T721). `stage.verify` imports it for P4 alone, to ask "
+                   "what the run's trees committed against `protected_paths` and "
+                   "the batch budget. Same path and same argument as `defect`: "
+                   "`approve.record` and `stage.advance` call verify, and the "
+                   "ledger check READS approvals, never records one or moves a "
+                   "run. build_walls reaches `worktree`, and through it "
+                   "tools.cli, which the loader below does not carry",
     "suite": "intake.baseline / component_baselines run the P5 engine. The "
              "ledger check never takes a baseline - it reads approvals - and "
              "suite reaches tools.cli, tools.review and the graph layer, none "

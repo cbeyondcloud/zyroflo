@@ -12,7 +12,11 @@
   <strong>100% free &amp; open source (MIT)</strong> — no third-party packages, no network, no API keys.<br>
   Product page → <a href="https://cbeyond.cloud/zyroflo" target="_blank" rel="noopener"><strong>cbeyond.cloud/zyroflo</strong></a>
   &nbsp;·&nbsp;
-  <a href="https://youtu.be/v_1nk1uJCRE" target="_blank" rel="noopener"><strong>Watch the explainer ▶</strong></a>
+  <a href="https://youtu.be/vG7y7SPL0AA" target="_blank" rel="noopener"><strong>Watch the explainer ▶</strong></a>
+</p>
+
+<p align="center">
+  Running AI delivery across many teams, or under audit? <a href="#free-vs-enterprise"><strong>See what Zyroflo Enterprise adds</strong></a> (private preview).
 </p>
 
 [![CI: runs locally](https://img.shields.io/badge/CI-runs_locally-blue.svg)](CONTRIBUTING.md#run-ci-before-you-ask-for-a-merge)
@@ -115,6 +119,10 @@ flowchart LR
 | `regulated` | all five, plus `medium` in `block_on` and signed (`dsse`) entries | every agent diff, at G3 |
 
 **G4 is the merge gate — hard in every regime**, and the installed CI check reads it. A profile may make a gate *harder* (a `gates:` block entry such as `G1: hard`), never softer.
+
+**The build walls are checked when `implementation` (P4) ends.** Leaving P4 is refused while the run's own commits since its recorded base (first parent only, so upstream work a merge brings in is not counted; a fast-forward or a rebase onto upstream puts upstream's commits on that line, and they are counted) commit a change to a `protected_paths` file (the run folder's own files aside), or one of them is over `max_files_per_batch` or `max_lines_per_batch` (every line counts, a binary file's or one a `-diff` attribute hides included). Uncommitted and untracked files are not seen. A component the check cannot look at is a problem too. `--force` moves on and records the override in the run's history.
+
+**An organisation's review suppressions (T716).** `policy.yml` may list `org_review_suppress`: exact finding ids an organisation has judged noise. Such an entry silences a review finding only when it is graded below the run's `block_on`, so it changes what a review reports and never whether it may exit; what it silenced, and what it named and did not silence, is printed apart as org-set. It is read only from `policy.yml` and is not in the shipped template. Upgrading: a harness older than T716 refuses a policy carrying the key, so upgrade the harness first; an absent key changes no output. For code built on the harness, `tools.review.loop.suppress_of` now returns a `Suppressions(repository, org)` value instead of a list, and it refuses iteration and truth-testing with `TypeError` so the two lists cannot be merged by accident; `learning.py --audit` now reads `policy.yml` and exits 3 when it cannot (3 wins over 1; the owed lines are still printed). `tools.sdlc.feedback.review_dispositions(target, run_id)` (T717) is new: every finding a run's closed review sessions recorded, as `{finding, source, disposition}` with no path, severity or line.
 
 A gate whose step does not run is never silently lost. On a fresh single-repo install with no graph (`--no-graph`, or the standalone installer) and no deploy command, `sdlc stage --target . --list` prints exactly this:
 
@@ -222,7 +230,19 @@ The full phase list, the capability-degradation table, and the gate regimes are 
 
 **Everything in this repository is free and open source under MIT, and stays that way** - every phase and gate, the approval ledger and its CI check, the audit trail, metrics and dashboards, the graph tier and every connector. Nothing here is a trial of a paid edition, and nothing will be moved behind a paywall.
 
-Cbeyond is building **Zyroflo Enterprise** on top of this engine. It imports the free modules and never forks them, and nothing here depends on it: the suite's [`tools/tests/test_open_core_split.py`](tools/tests/test_open_core_split.py) checks that no tracked file under `tools/`, `sdlc/` or `sdlc_templates/`, nor `sdlc-init.py`, apart from that guard's own two files, imports the `enterprise` package, writes the path `enterprise/` or uses the quoted word `'enterprise'` as a path segment (Python prose writing `import enterprise` counts too), and that no private path is tracked here. For what it offers, and the design-partner programme, see [cbeyond.cloud/zyroflo](https://cbeyond.cloud/zyroflo).
+**What Zyroflo Enterprise adds** (private preview). The free harness governs delivery in your repo or workspace. Enterprise is for organisations that need to govern it across teams:
+
+| | Free (this repository) | Zyroflo Enterprise (private preview) |
+|---|---|---|
+| **Who approved it** | Every gate decision in a hash-chained ledger your CI verifies | Plus sign-in through your identity provider (SSO), and a tamper-evident witness of the approval record, kept outside your repository |
+| **Who does the work** | The lifecycle runs under your AI coding tool, or the runners you configure | Plus Zyroflo Agents: governed agent pipelines (analysis, design, development, code review, QA), including your own agents; team and regulated runs require an OS sandbox by default (macOS, Linux, WSL2) |
+| **Spend and control** | Your own tools, keys and providers | For Zyroflo Agents: per-run budgets you set that stop a run, model calls sent through one metering gateway, team monthly caps when that gateway is connected, and a kill switch |
+| **Across teams** | A repository or a multi-component workspace, with an offline roll-up of many repositories' metrics | A control plane with roles, dashboards and a cross-repository record of approvals |
+| **Getting better** | Your team improves its own pipeline | Plus Zyroflo Agents lessons proposed from your team's corrections; nothing is applied until a person approves it |
+
+Regulated or multi-team engineering organisation? We're looking for design partners: see [cbeyond.cloud/zyroflo](https://cbeyond.cloud/zyroflo/#editions).
+
+Cbeyond is building **Zyroflo Enterprise** on top of this engine. It imports the free modules and never forks them, and nothing here depends on it: the suite's [`tools/tests/test_open_core_split.py`](tools/tests/test_open_core_split.py) checks that no tracked file under `tools/`, `sdlc/` or `sdlc_templates/`, nor `sdlc-init.py`, apart from that guard's own two files, imports the `enterprise` package, writes the path `enterprise/` or uses the quoted word `'enterprise'` as a path segment (Python prose writing `import enterprise` counts too), and that no private path is tracked here.
 
 ## Multi-component workspaces
 
@@ -274,6 +294,14 @@ python .sdlc/ledger_check.py --ledger --target . --base origin/main
 ```
 
 That file is generated, self-contained, and standard-library only: no harness clone, no packages, no network. Installing the workflow does not *enforce* it — GitHub only requires a check a branch protection rule names, and that grant is the repository owner's to make.
+
+**Turning on separation of duties.** Add one line to `.sdlc/policy.yml` and commit it:
+
+```yaml
+self_approval: forbid
+```
+
+From then on `approve.py` refuses a gate approval whose approver is the change's author: the `--author` you name, else the author of the repository's last commit. An author it cannot tell is a refusal, not a pass. `sdlc policy --target . --validate` checks the file. Approvals recorded under `allow` before the change are not failed by the CI check; it counts them on a non-fatal line.
 
 ## The audit trail
 
