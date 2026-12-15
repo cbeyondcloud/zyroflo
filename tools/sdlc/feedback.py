@@ -163,6 +163,24 @@ def pending_edits(target: Path, run_id: str) -> tuple[list[tuple[str, str]],
     return edited, lost
 
 
+def accepted(target: Path, run_id: str) -> dict[str, str]:
+    """The run's artifact map as `capture` would leave it, WITHOUT writing (T714).
+
+    `pending_edits`, read-only, gives the edited artifacts; each is hashed where
+    `repin` would hash it - under `state.artifact_key`, a key the ledger would
+    refuse left as recorded - so `approve.prepare` returns the digests a decision
+    taken now would pin. Nothing is kept, saved or appended."""
+    target = Path(target)
+    out = dict(ledger.load(target, run_id).get("artifacts", {}))
+    edited, _ = pending_edits(target, run_id)
+    for rel, _was in edited:
+        if ledger.key_refusal(rel):
+            continue
+        key = ledger.artifact_key(rel)
+        out[key] = ledger.digest_of(ledger.run_dir(target, run_id) / key, target)
+    return out
+
+
 def repin(target: Path, run_id: str, rels: list[str]) -> dict[str, str]:
     """Re-hash each artifact and return `rel -> the accepted digest`.
 
@@ -591,12 +609,30 @@ def capture(target: Path, run_id: str, gate: str, verdict: str, approver: str,
     # discovered by nobody. The corrections above are already on file and stay
     # there — they are true about the artifacts whichever way the gate goes.
     if append(target, run_id, [row]) != 1:
-        raise RuntimeError(
-            f"the {gate} verdict was not recorded: {FEEDBACK} already holds a "
-            f"row with id {row['id']!r}, so it would be deduped away rather "
+        raise RuntimeError(_deduped(target, run_id, gate, row["id"]))
+    return rows + [row]
+
+
+def _deduped(target: Path, run_id: str, gate: str, row_id: str) -> str:
+    """`capture`'s refusal of a gate row the record already holds."""
+    return (f"the {gate} verdict was not recorded: {FEEDBACK} already holds a "
+            f"row with id {row_id!r}, so it would be deduped away rather "
             f"than written. Repair {path_of(target, run_id)} and take the gate "
             f"again - recording nothing and reporting success is worse")
-    return rows + [row]
+
+
+def gate_row_refusal(target: Path, run_id: str, gate: str) -> str:
+    """`capture`'s own refusal of the gate row it would write now, asked READ-ONLY,
+    or "" (T714). Its reach, listed: a gate row number this record cannot be
+    numbered past (`next_gate_number`), and an id already on file (the dedupe
+    `capture` refuses). Nothing else `capture` reads is asked here."""
+    try:
+        row_id = f"gate:{gate}:{next_gate_number(target, run_id, gate)}"
+    except RuntimeError as exc:
+        return str(exc)
+    if any(r.get("id") == row_id for r in read(target, run_id) if "_unreadable" not in r):
+        return _deduped(target, run_id, gate, row_id)
+    return ""
 
 
 def summary(target: Path, run_id: str) -> dict:

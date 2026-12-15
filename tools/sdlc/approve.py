@@ -37,12 +37,13 @@ attributed and not be.
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -132,18 +133,29 @@ def approvals_path(target: Path, run_id: str) -> Path:
     return ledger.run_dir(target, run_id) / APPROVALS
 
 
-def entry_hash(entry: dict) -> str:
-    """The entry's own hash: canonical JSON of everything EXCEPT the hash
-    field, which cannot contain itself. Separators are pinned so the digest
-    does not depend on how json.dumps happens to space things."""
+def canonical_payload(entry: dict) -> bytes:
+    """The entry's canonical bytes: everything EXCEPT `hash` and `signature`, as
+    compact sorted JSON in UTF-8. The ONE spelling the hash, a DSSE signature and
+    its check all cover (T714), so a decision signed on another machine signs
+    exactly the bytes this file verifies. Separators are pinned so the bytes do
+    not depend on how json.dumps happens to space things."""
     # `signature` is excluded for the same reason `hash` is: it is computed
     # FROM this digest, so covering it would be circular. Excluding it
     # changes no existing entry's hash - an unsigned entry has no such key -
     # so ledgers written before signing existed still verify unchanged.
-    body = {k: v for k, v in entry.items() if k not in ("hash", "signature")}
-    blob = json.dumps(body, sort_keys=True, separators=(",", ":"),
+    return _canon({k: v for k, v in entry.items() if k not in ("hash", "signature")})
+
+
+def _canon(value) -> bytes:
+    """Compact sorted JSON in UTF-8: `canonical_payload`'s encoding, of any value."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
                       ensure_ascii=False).encode("utf-8")
-    return "sha256:" + hashlib.sha256(blob).hexdigest()
+
+
+def entry_hash(entry: dict) -> str:
+    """The entry's own hash: of `canonical_payload`, which leaves out the hash
+    field, since it cannot contain itself."""
+    return "sha256:" + hashlib.sha256(canonical_payload(entry)).hexdigest()
 
 
 def read_chain(target: Path, run_id: str) -> list[dict]:
@@ -437,10 +449,8 @@ def sign_entry(entry: dict, signer) -> dict:
     """
     from securesystemslib.dsse import Envelope
 
-    body = {k: v for k, v in entry.items() if k not in ("hash", "signature")}
-    payload = json.dumps(body, sort_keys=True, separators=(",", ":"),
-                         ensure_ascii=False).encode("utf-8")
-    envelope = Envelope(payload=payload, payload_type=PAYLOAD_TYPE, signatures={})
+    envelope = Envelope(payload=canonical_payload(entry), payload_type=PAYLOAD_TYPE,
+                        signatures={})
     envelope.sign(signer)
     return {"dsse": envelope.to_dict(),
             "public_key": signer.public_key.to_dict(),
@@ -471,38 +481,65 @@ def verify_signatures(target: Path, run_id: str) -> list[str]:
                 f"a pass"]
     problems = []
     for i, entry in enumerate(read_chain(target, run_id), 1):
-        block = entry.get("signature")
-        if not block:
+        if not entry.get("signature"):
             continue
-        gate = entry.get("gate", "?")
-        try:
-            key = Key.from_dict(block["keyid"], block["public_key"])
-            envelope = Envelope.from_dict(block["dsse"])
-        except (KeyError, TypeError, ValueError) as exc:
-            problems.append(f"entry {i} ({gate}): its signature block cannot be "
-                            f"read ({exc}) - a signature nobody can parse is not "
-                            f"a signature")
-            continue
-        if envelope.payload_type != PAYLOAD_TYPE:
-            problems.append(f"entry {i} ({gate}): the envelope declares "
-                            f"{envelope.payload_type!r}, not {PAYLOAD_TYPE!r}")
-            continue
-        # It must attest THIS entry, not merely be a valid envelope: a signature
-        # lifted from another entry would otherwise verify perfectly.
-        body = {k: v for k, v in entry.items() if k not in ("hash", "signature")}
-        want = json.dumps(body, sort_keys=True, separators=(",", ":"),
-                          ensure_ascii=False).encode("utf-8")
-        if envelope.payload != want:
-            problems.append(f"entry {i} ({gate}): the signature is over different "
-                            f"bytes than the entry - the line was edited after it "
-                            f"was signed, or the block came from elsewhere")
-            continue
-        try:
-            envelope.verify([key], 1)
-        except Exception as exc:                    # noqa: BLE001 - any failure
-            problems.append(f"entry {i} ({gate}): the signature does not verify "
-                            f"against the key it carries ({type(exc).__name__})")
+        if why := signature_problem(entry, Envelope, Key):
+            problems.append(f"entry {i} ({entry.get('gate', '?')}): {why}")
     return problems
+
+
+def signature_problem(entry: dict, Envelope, Key) -> str:
+    """Why `entry`'s signature block does not attest it, or "" when it does: one
+    check, for `verify_signatures` and `apply_signed` (T714). It proves the
+    envelope verifies under the key the entry CARRIES, over `canonical_payload`;
+    whose key that is, is the caller's question (`sign_entry`)."""
+    block = entry.get("signature")
+    try:
+        # Copies: `Key.from_dict` pops the fields it reads, and `apply_signed` goes
+        # on to WRITE this entry - measured, the line lost its key type and scheme.
+        key = Key.from_dict(block["keyid"], copy.deepcopy(block["public_key"]))
+        envelope = Envelope.from_dict(copy.deepcopy(block["dsse"]))
+    except (KeyError, TypeError, ValueError) as exc:
+        return (f"its signature block cannot be read ({exc}) - a signature nobody "
+                f"can parse is not a signature")
+    if envelope.payload_type != PAYLOAD_TYPE:
+        return f"the envelope declares {envelope.payload_type!r}, not {PAYLOAD_TYPE!r}"
+    # It must attest THIS entry, not merely be a valid envelope: a signature
+    # lifted from another entry would otherwise verify perfectly.
+    if envelope.payload != canonical_payload(entry):
+        return ("the signature is over different bytes than the entry - the line was "
+                "edited after it was signed, or the block came from elsewhere")
+    try:
+        envelope.verify([key], 1)
+    except Exception as exc:                        # noqa: BLE001 - any failure
+        return (f"the signature does not verify against the key it carries "
+                f"({type(exc).__name__})")
+    return ""
+
+
+def _rebuilt_signature(block: dict, Envelope, Key) -> dict:
+    """The signature block `sign_entry` would write, rebuilt from `block`'s own parsed
+    envelope and key (T714 review). `canonical_payload` excludes `signature`, so the
+    hash and the DSSE payload cover NOTHING inside the block: an extra nested in `dsse`
+    or `public_key`, or a pad beside the keyid, would ride along unhashed and unsigned.
+    Re-serialising the parsed objects keeps only the envelope, the public key and the
+    keyid - `apply_signed` refuses a block that does not canonicalise back to this, and
+    writes the rebuilt one. Deepcopied because `from_dict` pops what it reads and the
+    entry is written afterwards (as `signature_problem`'s own copies guard against).
+
+    securesystemslib round-trips any field it does not recognise (`unrecognized_fields`
+    on the key and on each signature, and the raw `keyval` map), so those are stripped
+    at every level - a smuggle nested in the key, its keyval or a signature does not
+    survive, not only a top-level one. For a clean block this is the identity: clean
+    `keyval` is exactly `{"public": ...}` and clean unrecognized fields are empty."""
+    key = Key.from_dict(block["keyid"], copy.deepcopy(block["public_key"]))
+    envelope = Envelope.from_dict(copy.deepcopy(block["dsse"]))
+    key.unrecognized_fields.clear()
+    key.keyval = {"public": key.keyval["public"]}
+    sigs = envelope.signatures
+    for sig in (sigs.values() if isinstance(sigs, dict) else sigs):
+        sig.unrecognized_fields.clear()
+    return {"dsse": envelope.to_dict(), "public_key": key.to_dict(), "keyid": key.keyid}
 
 
 #: Where an entry's `author` came from (T707). `flag`: the caller named it (`--author`,
@@ -803,24 +840,53 @@ def _append_entry(target: Path, run_id: str, gate: str, verdict: str, approver: 
                   forced: bool) -> dict:
     """The one writer `record` and `append_entry` share: link, hash, sign, append,
     and the `gate_decided` event that points at the entry."""
-    chain = read_chain(target, run_id)
-    if chain and "_unreadable" in chain[-1]:
-        raise RuntimeError("the last ledger line is not readable JSON - repair it "
-                           "before appending, or the chain starts lying here")
-    from tools.sdlc import events
-    events.require_appendable(target, run_id)
-    entry = {
-        "schema_version": SCHEMA_VERSION, "kind": "approval", "run_id": run_id,
-        "gate": gate, "verdict": verdict, "approver": approver, "at": _now(),
-        "artifacts": artifacts, "notes": notes, **extra,
-        "prev": chain[-1].get("hash", "") if chain else "",
-    }
+    chain = _appendable_chain(target, run_id)
+    entry = _compose(run_id, gate, verdict, approver, _now(), artifacts, notes, extra,
+                     _tip(chain))
     entry["hash"] = entry_hash(entry)
     if signer is not None:
         # AFTER the hash and excluded from it: the envelope attests the same
         # canonical body the hash covers, so the two agree by construction
         # rather than by ordering luck.
         entry["signature"] = sign_entry(entry, signer)
+    _write_entry(target, run_id, entry, step=step, forced=forced)
+    return entry
+
+
+def _appendable_chain(target: Path, run_id: str) -> list[dict]:
+    """The chain, refused when a new line could not link to it, and the events
+    chain asked the same question - both before the first write (T465)."""
+    chain = read_chain(target, run_id)
+    if chain and "_unreadable" in chain[-1]:
+        raise RuntimeError("the last ledger line is not readable JSON - repair it "
+                           "before appending, or the chain starts lying here")
+    from tools.sdlc import events
+    events.require_appendable(target, run_id)
+    return chain
+
+
+def _tip(chain: list[dict]) -> str:
+    """The hash a new entry links to: the last entry's, or "" for the first."""
+    return chain[-1].get("hash", "") if chain else ""
+
+
+def _compose(run_id: str, gate: str, verdict, approver, at, artifacts: dict, notes,
+             extra: dict, prev: str) -> dict:
+    """An entry's fields, before its hash: the one shape `_append_entry` writes and
+    `prepare` returns (less the decision's own fields)."""
+    return {
+        "schema_version": SCHEMA_VERSION, "kind": "approval", "run_id": run_id,
+        "gate": gate, "verdict": verdict, "approver": approver, "at": at,
+        "artifacts": artifacts, "notes": notes, **extra, "prev": prev,
+    }
+
+
+def _write_entry(target: Path, run_id: str, entry: dict, *, step: str,
+                 forced: bool) -> None:
+    """Append a finished entry - hashed, signed or not - and the `gate_decided` event
+    that points at it. The one write `_append_entry` and `apply_signed` share."""
+    from tools.sdlc import events
+    gate, verdict, approver = entry["gate"], entry["verdict"], entry["approver"]
     ledger.append_record(approvals_path(target, run_id),
                          json.dumps(entry, sort_keys=True, ensure_ascii=False) + "\n")
 
@@ -842,29 +908,118 @@ def _append_entry(target: Path, run_id: str, gate: str, verdict: str, approver: 
                   waited_ms=(events.millis_between(waiting["at"], at)
                              if waiting is not None else None),
                   forced=forced)
-    return entry
 
 
-def record(target: Path, run_id: str, gate: str, verdict: str, approver: str,
-           notes: str = "", force: bool = False, author: str | None = None) -> dict:
-    """Append one entry and move the run. Refuses more than it accepts, on
-    purpose: this file is the record a merge is defended with."""
+#: The fields a decision adds to a prepared entry (T714): what `prepare` leaves out.
+DECISION_FIELDS = ("verdict", "approver", "at", "notes", "hash", "signature")
+
+#: The `ApplyRefused` codes that mean the state the decision was about has MOVED, so
+#: it must be asked again over the state as it is now. Every other code is a fault of
+#: this machine, or of the entry, and asking again would not help.
+STALE_CODES = ("prev-moved", "artifact-drift", "field-mismatch")
+
+#: Every code `apply_signed` refuses with, in the order it asks. The preflight's are
+#: `record`'s own refusals; the rest are the entry's. A test pairs each with a raise.
+REFUSAL_CODES = (
+    "malformed-entry",
+    # `_preflight`, in `record`'s order:
+    "unknown-gate", "unknown-verdict", "no-approver", "state-unreadable",
+    "terminal-run", "phase-unreadable", "phase-not-reached", "owed-artifacts",
+    "policy-unreadable", "policy-loosened", "author-unreadable", "bad-author",
+    "self-approval", "unknown-signing-mode", "chain-unreadable",
+    "events-unappendable", "could-not-prepare",
+    # the decision and its envelope:
+    "approver-not-as-judged", "bad-at", "bad-notes", "not-dsse", "hash-mismatch",
+    "no-verifier", "bad-signature",
+    # the state it was about:
+    "prev-moved", "artifact-drift", "field-mismatch",
+    # the feedback capture:
+    "feedback-unwritable", "capture-failed",
+)
+
+#: The longest `notes` a decision made elsewhere may carry (T714). `record`'s notes
+#: are typed here; these arrive from another machine, so they are bounded.
+APPLIED_NOTES_MAX = 2000
+
+#: How far past `_now()` an applied decision's `at` may sit (T714 review). A decision
+#: SIGNED elsewhere and delivered here cannot have been taken in the future, so a
+#: timestamp beyond a few minutes of clock skew is a bad envelope, not a late delivery.
+#: Only the future is bounded: the past has no unambiguous floor here (a run need not
+#: have halted, so the gate-waiting instant is not always known, and any fixed age cap
+#: would reject a legitimately delayed delivery), and the reported hole was a FUTURE
+#: `at` accepted - so the one side the signal is clear on is the one that is bounded.
+AT_FUTURE_SKEW = timedelta(minutes=5)
+
+#: The keys `sign_entry` writes, and the only ones a signature block may hold.
+SIGNATURE_KEYS = frozenset({"dsse", "public_key", "keyid"})
+
+
+class ApplyRefused(RuntimeError):
+    """`apply_signed` refused an entry (T714). Nothing was written, except where a
+    code says otherwise (`capture-failed`, and `prev-moved` or `chain-unreadable`
+    when found on the re-read after the capture: the feedback rows the capture wrote
+    stand AND `state.json`'s artifacts stay re-pinned to the bytes the human accepted
+    (`feedback.repin`), as `record`'s do when it refuses there; no ledger line, event
+    or status move is written).
+
+    `code` is one of `REFUSAL_CODES`; `stale` is derived from it - True exactly for
+    `STALE_CODES`, when the decision is about a state that has moved, and a fresh
+    `prepare` and a fresh decision are the remedy. **`field-mismatch` also means an
+    entry that was forged, or sent to the wrong repository or run**: from here the
+    two cannot be told apart, and either way this entry will never apply. False
+    means re-asking would not help: the decision may still be good (an unreadable
+    chain or policy - repair it and apply again), the entry is bad (a malformed
+    field, a bad envelope), or it can never apply here (`terminal-run`: a terminal
+    run takes no further approvals, whatever is retried)."""
+
+    def __init__(self, code: str, message: str):
+        if code not in REFUSAL_CODES:
+            raise ValueError(f"unknown refusal code {code!r}")
+        super().__init__(message)
+        self.code = code
+        self.stale = code in STALE_CODES
+
+
+def _preflight(target: Path, run_id: str, gate: str, *, author: str | None,
+               decision: tuple | None = None, force: bool = False, sign: bool = False,
+               step=None) -> dict:
+    """Every refusal `record` makes before it writes, in `record`'s order, and what
+    they read: the one door `record`, `prepare` and `apply_signed` share (T714).
+
+    `decision` is `(verdict, approver)` when there is one to admit - `record`'s and
+    `apply_signed`'s - and None for `prepare`, which has none; the self-approval rule
+    needs the approver, so it runs only with one. `sign` resolves the signer, which
+    only `record` holds. `step`, when given, is called with a refusal code before
+    each check, so a caller can say WHICH check refused."""
+    at = step if step is not None else (lambda code: None)
+    at("unknown-gate")
     gate_phase = gate_phase_of(target, gate)
-    if verdict not in VERDICTS:
-        raise ValueError(f"unknown verdict {verdict!r} - one of {', '.join(VERDICTS)}")
-    # T712: admitted and recorded by the judge's own helper, before the run is read
-    # or anything written - a library caller's padded approver is recorded stripped, and a
-    # blank or non-string one is unknown, so it is refused rather than recorded as a
-    # claim nothing can judge. The CLI door (`who`) already passed a stripped value.
-    approver = guardrails.known_identity(approver)
-    if not approver:
-        raise RuntimeError("no approver: pass --approver, or set git config user.email "
-                           "in the target - an approval attributed to nobody is not one")
+    approver = None
+    if decision is not None:
+        verdict, approver = decision
+        at("unknown-verdict")
+        if verdict not in VERDICTS:
+            raise ValueError(f"unknown verdict {verdict!r} - one of {', '.join(VERDICTS)}")
+        # T712: admitted and recorded by the judge's own helper, before the run is
+        # read or anything written - a library caller's padded approver is recorded
+        # stripped, and a blank or non-string one is unknown, so it is refused rather
+        # than recorded as a claim nothing can judge. The CLI door (`who`) already
+        # passed a stripped value.
+        at("no-approver")
+        approver = guardrails.known_identity(approver)
+        if not approver:
+            raise RuntimeError("no approver: pass --approver, or set git config "
+                               "user.email in the target - an approval attributed to "
+                               "nobody is not one")
+    at("state-unreadable")
     st = ledger.load(target, run_id)
+    at("terminal-run")
     if st.get("status") in ledger.TERMINAL:
         raise RuntimeError(f"run {run_id} is {st['status']} - a terminal run takes no "
                            f"further approvals")
+    at("phase-unreadable")
     reached = ledger.PHASES.index(st.get("phase", "P0"))
+    at("phase-not-reached")
     if reached < ledger.PHASES.index(gate_phase) and not force:
         raise RuntimeError(
             f"run {run_id} is at {st['phase']} and {gate} stands at "
@@ -879,6 +1034,7 @@ def record(target: Path, run_id: str, gate: str, verdict: str, approver: str,
     # A phase the workspace does not run owes nothing — asking `scoping` for
     # `20-scope.md` in a repository with no graph would be demanding an artifact
     # from a phase that never happened.
+    at("owed-artifacts")
     running = [s.phase for s in stages.active(target)]
     owed = (stages.verify(target, run_id, gate_phase)
             if gate_phase in running else [])
@@ -891,9 +1047,11 @@ def record(target: Path, run_id: str, gate: str, verdict: str, approver: str,
     # runner, because a runner that skips the check is exactly the case the
     # policy exists for. A policy that cannot be read is a refusal: enforcing an
     # unreadable constitution is the same as having none.
+    at("policy-unreadable")
     rules = guardrails.load(target)
     dials = guardrails.profile_dials(target)
     overrides = guardrails.gate_overrides(target)
+    at("policy-loosened")
     # T441c: the required_phases / required_gates floors compare against the
     # RESOLVED pipeline, which `policy` cannot read (the `policy`->`stage` cycle).
     # `approve` already imports `stage`, so this is the caller that resolves them
@@ -911,11 +1069,16 @@ def record(target: Path, run_id: str, gate: str, verdict: str, approver: str,
     # call, stripped before it is judged so a blank one is unknown in both places.
     # It used to be judged and thrown away, which left separation of duties
     # enforced at this door and provable from nowhere.
-    who_wrote = authorship(author if author is not None else guardrails.head_author(target),
-                           "flag" if author is not None else "git-head")
-    if refused := guardrails.self_approval(rules, approver, who_wrote["author"] or ""):
-        raise RuntimeError(refused[0])
+    at("author-unreadable")
+    claimed = author if author is not None else guardrails.head_author(target)
+    at("bad-author")
+    who_wrote = authorship(claimed, "flag" if author is not None else "git-head")
+    if approver is not None:
+        at("self-approval")
+        if refused := guardrails.self_approval(rules, approver, who_wrote["author"] or ""):
+            raise RuntimeError(refused[0])
 
+    at("unknown-signing-mode")
     declared = signing_mode(target)
     if declared not in guardrails.SIGNING_MODES:
         raise RuntimeError(f"unknown signing mode {declared!r} in .sdlc/profile.yml "
@@ -927,7 +1090,7 @@ def record(target: Path, run_id: str, gate: str, verdict: str, approver: str,
     resolved = guardrails.effective(rules, dials, overrides)
     mode = resolved["signing"]
     signer = None
-    if mode == "dsse":
+    if mode == "dsse" and sign:
         why = ("profile asks for signing: dsse" if declared == "dsse"
                else f"gate_profile: {resolved['gate_profile']} requires signing: dsse")
         if blockers := dsse_blockers(target):
@@ -935,6 +1098,7 @@ def record(target: Path, run_id: str, gate: str, verdict: str, approver: str,
                                + "; ".join(blockers))
         signer = signer_from(Path(os.environ[SIGNING_KEY_ENV].strip()))
 
+    at("chain-unreadable")
     chain = read_chain(target, run_id)
     if chain and "_unreadable" in chain[-1]:
         raise RuntimeError("the last ledger line is not readable JSON - repair it "
@@ -944,24 +1108,22 @@ def record(target: Path, run_id: str, gate: str, verdict: str, approver: str,
     # line below, and it was only there that a broken events chain refused - so
     # an approval reported as refused stood, and every retry recorded another
     # one in the append-only ledger that unblocks the gate.
+    at("events-unappendable")
     from tools.sdlc import events
     events.require_appendable(target, run_id)
-    # Item 34, and the ordering is the whole of it. `st` was loaded at the top,
-    # and its artifact map holds the hash from the moment the AGENT wrote each
-    # file. A human who improved the design before approving it therefore
-    # pinned bytes that no longer existed — an approval void the instant it was
-    # written, about an edit the approver had just made themselves. Capturing
-    # the human-vs-agent delta re-pins what they actually accepted, which is
-    # why the state is re-read here: the entry below must copy the refreshed
-    # map. A post-approval edit still voids the gate, which is item 32's
-    # property intact and now aimed at the right bytes.
-    #
-    # Imported locally, for the reason `stage.verify` states about its judges:
-    # feedback reads the ADR and stage contracts, and a module-level import
-    # would make this file depend on the graph layer to record a verdict.
-    from tools.sdlc import feedback as corrections
-    corrections.capture(target, run_id, gate, verdict, approver, notes)
-    st = ledger.load(target, run_id)
+    return {"gate_phase": gate_phase, "approver": approver, "st": st, "reached": reached,
+            "owed": owed, "rules": rules, "dials": dials, "overrides": overrides,
+            "resolved": resolved, "mode": mode, "signer": signer,
+            "who_wrote": who_wrote, "chain": chain}
+
+
+def _fields(target: Path, gate: str, ctx: dict, phase, artifact_map: dict,
+            force: bool) -> tuple[dict, dict]:
+    """(the fields that are `record`'s own, the artifacts this gate is about), from a
+    preflight and an artifact map: the one builder `record` and `prepare` share."""
+    gate_phase, reached, owed = ctx["gate_phase"], ctx["reached"], ctx["owed"]
+    rules, dials, overrides = ctx["rules"], ctx["dials"], ctx["overrides"]
+    resolved = ctx["resolved"]
     # T688 (Z6): `record` builds the fields that are ITS OWN - phase, regime,
     # resolved gates, the override flags - and hands them to the one writer it
     # now shares with `append_entry`. Entries are serialised with sorted keys, so
@@ -969,9 +1131,9 @@ def record(target: Path, run_id: str, gate: str, verdict: str, approver: str,
     # by design, T707's three authorship keys;
     # `test_append_entry.test_record_writes_exactly_what_it_wrote_before` pins it.
     extra = {
-        "phase": st.get("phase"), "gate_profile":
+        "phase": phase, "gate_profile":
             intake_mod.profile_value(target, "gate_profile") or "unset",
-        "signing": mode,
+        "signing": ctx["mode"],
         # Which constitution was in force. An auditor reading this entry years
         # later should not have to guess whether a policy file existed yet.
         "policy_source": (found.name if (found := guardrails.locate(target))
@@ -1002,7 +1164,7 @@ def record(target: Path, run_id: str, gate: str, verdict: str, approver: str,
         # `self_approval` mode that judged it, so an auditor need not read the
         # policy file as it stood that day. A claim, not proof: see
         # `separation_of_duties`.
-        **who_wrote,
+        **ctx["who_wrote"],
         "self_approval": rules["self_approval"],
     }
     # The artifacts THIS GATE is a verdict about, not the whole run. A gate
@@ -1013,12 +1175,13 @@ def record(target: Path, run_id: str, gate: str, verdict: str, approver: str,
     # that had just authorised the fix. Everything recorded stays covered by
     # `state.verify_artifacts`, which asks the different question of whether
     # what was RECORDED still matches the tree.
-    artifacts = {rel: digest for rel, digest in st.get("artifacts", {}).items()
+    artifacts = {rel: digest for rel, digest in artifact_map.items()
                  if stages.governs(gate, rel)}
-    entry = _append_entry(target, run_id, gate, verdict, approver, artifacts,
-                          step=gate_phase, notes=notes, extra=extra, signer=signer,
-                          forced=bool(force))
+    return extra, artifacts
 
+
+def _move_run(target: Path, run_id: str, gate: str, verdict: str, approver: str) -> None:
+    """The status a recorded verdict moves the run to: `record`'s and `apply_signed`'s."""
     # Only a ledger entry unblocks — that is the whole mechanism.
     if verdict == "approve":
         ledger.advance(target, run_id, status="running",
@@ -1039,8 +1202,250 @@ def record(target: Path, run_id: str, gate: str, verdict: str, approver: str,
         ledger.advance(target, run_id, status="halted",
                        note=f"{gate} rejected by {approver} - the run halts until "
                             f"the work changes and a fresh approval is recorded")
+
+
+def record(target: Path, run_id: str, gate: str, verdict: str, approver: str,
+           notes: str = "", force: bool = False, author: str | None = None) -> dict:
+    """Append one entry and move the run. Refuses more than it accepts, on
+    purpose: this file is the record a merge is defended with. Every refusal is
+    `_preflight`'s, made before anything is written."""
+    ctx = _preflight(target, run_id, gate, author=author, decision=(verdict, approver),
+                     force=force, sign=True)
+    approver = ctx["approver"]
+    # Item 34, and the ordering is the whole of it. `st` was loaded at the top,
+    # and its artifact map holds the hash from the moment the AGENT wrote each
+    # file. A human who improved the design before approving it therefore
+    # pinned bytes that no longer existed — an approval void the instant it was
+    # written, about an edit the approver had just made themselves. Capturing
+    # the human-vs-agent delta re-pins what they actually accepted, which is
+    # why the state is re-read here: the entry below must copy the refreshed
+    # map. A post-approval edit still voids the gate, which is item 32's
+    # property intact and now aimed at the right bytes.
+    #
+    # Imported locally, for the reason `stage.verify` states about its judges:
+    # feedback reads the ADR and stage contracts, and a module-level import
+    # would make this file depend on the graph layer to record a verdict.
+    from tools.sdlc import feedback as corrections
+    corrections.capture(target, run_id, gate, verdict, approver, notes)
+    st = ledger.load(target, run_id)
+    extra, artifacts = _fields(target, gate, ctx, st.get("phase"),
+                               st.get("artifacts", {}), force)
+    entry = _append_entry(target, run_id, gate, verdict, approver, artifacts,
+                          step=ctx["gate_phase"], notes=notes, extra=extra,
+                          signer=ctx["signer"], forced=bool(force))
+    _move_run(target, run_id, gate, verdict, approver)
     return entry
 
+
+def _prepared(target: Path, run_id: str, gate: str, ctx: dict) -> dict:
+    """The entry `record` would write after this preflight, less `DECISION_FIELDS`.
+
+    The artifacts are the map `record`'s feedback capture would leave - a human's
+    pending edits re-pinned - computed without writing (`feedback.accepted`)."""
+    from tools.sdlc import feedback as corrections   # local: see `record`
+    extra, artifacts = _fields(target, gate, ctx, ctx["st"].get("phase"),
+                               corrections.accepted(target, run_id), force=False)
+    entry = _compose(run_id, gate, None, None, None, artifacts, None, extra,
+                     _tip(ctx["chain"]))
+    return {k: v for k, v in entry.items() if k not in DECISION_FIELDS}
+
+
+def prepare(target: Path, run_id: str, gate: str, author: str | None = None) -> dict:
+    """What `record` would write for `gate` now, less the decision's own fields
+    (`DECISION_FIELDS`: verdict, approver, at, notes, hash, signature) - for a gate
+    decided ELSEWHERE (T714). Nothing is written and no signing key is asked for.
+
+    Every refusal `record` makes before it writes applies, in its words, except the
+    two that need what only a decision has: the self-approval rule (there is no
+    approver yet; `apply_signed` applies it) and the signer (the key is the deciding
+    machine's). The artifacts are those a human's pending edits would be re-pinned to
+    at the decision, as `record`'s capture re-pins them. `author` is `record`'s:
+    named, it is recorded with `author_source: flag`; else HEAD's author is.
+
+    The other machine adds the decision fields, hashes the result (`entry_hash`) and
+    signs `canonical_payload(entry)` under DSSE (`PAYLOAD_TYPE`); `apply_signed`
+    takes it from there."""
+    return _prepared(target, run_id, gate, _preflight(target, run_id, gate, author=author))
+
+
+def _instant(at: str) -> bool:
+    """Whether `at` is an instant in `_now()`'s own form: UTC, to the second."""
+    try:
+        parsed = datetime.fromisoformat(at)
+    except ValueError:
+        return False
+    return (parsed.tzinfo is not None
+            and parsed.astimezone(timezone.utc).isoformat(timespec="seconds") == at)
+
+
+def _malformed(entry) -> str:
+    """Why `entry` is not shaped like an entry `_compose` builds, or ""."""
+    if not isinstance(entry, dict):
+        return "a signed decision is an entry object"
+    if not isinstance(entry.get("gate"), str) or not entry["gate"]:
+        return "the entry names no gate"
+    artifacts = entry.get("artifacts")
+    if not isinstance(artifacts, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in artifacts.items()):
+        return "`artifacts` is a map of path to digest, both text"
+    for key in ("prev", "hash"):
+        if not isinstance(entry.get(key), str):
+            return f"`{key}` is text"
+    try:
+        canonical_payload(entry)
+    except (TypeError, ValueError) as exc:
+        return f"the entry is not JSON ({exc})"
+    return ""
+
+
+def apply_signed(target: Path, run_id: str, entry: dict, author: str | None = None) -> dict:
+    """Append `entry`, a decision signed elsewhere, holding no signer (T714).
+
+    Refused (`ApplyRefused`, see `REFUSAL_CODES` for the order it asks in) unless:
+    the entry is shaped as `_compose` builds one; every refusal `record` makes before
+    it writes passes, self-approval included; the approver is recorded as judged,
+    `at` is an instant in `_now()`'s form and `notes` text of at most
+    `APPLIED_NOTES_MAX` characters; the resolved signing is `dsse`; the hash agrees;
+    the signature block holds exactly `SIGNATURE_KEYS` and its envelope verifies over
+    `canonical_payload(entry)` under the key it carries; `prev` is the chain's tip;
+    and every other field's canonical bytes equal a fresh `prepare`'s.
+
+    **`author` is this machine's decision, never the entry's** (`record`'s rule):
+    HEAD's author unless the caller passes one. An entry claiming another author -
+    by flag or not - is `field-mismatch`.
+
+    The faults that are this machine's or the entry's are asked first, so a decision
+    that might be good is never reported stale for a reason that was not the state
+    moving. **What it proves:** that the entry is internally consistent and exactly
+    what this repository would record now. Whose key signed it is the caller's
+    question: as with `verify_signatures`, the public key travels with the entry.
+
+    **A redelivery** of an entry already at its place in the chain returns it and
+    writes nothing. That check comes after the refusals `record` makes, so a
+    redelivery to a run since closed is `terminal-run` (not stale, nothing written):
+    a caller that delivers at least once should look for the hash first.
+
+    Then it does what `record` does after its checks: the feedback capture, the
+    line, `gate_decided` and the status move. **What it checks read-only before the
+    capture, and what it cannot:** the capture's own refusal of a gate row it cannot
+    number (`feedback.gate_row_refusal`) is asked first, so it refuses with nothing
+    written (`feedback-unwritable`); any other failure inside the capture is
+    `capture-failed`, after it may have written correction rows, as `record` leaves
+    them. After the capture the chain is read again, and a tip that moved meanwhile
+    is `prev-moved`, so two decisions never fork the chain from one `prev` in this
+    process. Two PROCESSES appending at once are not serialised here: no lock is
+    taken, as `record` takes none."""
+    if why := _malformed(entry):
+        raise ApplyRefused("malformed-entry", why)
+    gate = entry["gate"]
+    steps: list[str] = []
+    try:
+        ctx = _preflight(target, run_id, gate, author=author,
+                         decision=(entry.get("verdict"), entry.get("approver")),
+                         step=steps.append)
+        steps.append("could-not-prepare")
+        fresh = _prepared(target, run_id, gate, ctx)
+    except Exception as exc:                        # noqa: BLE001 - classed, chained
+        raise ApplyRefused(steps[-1] if steps else "could-not-prepare", str(exc)) from exc
+    if ctx["approver"] != entry.get("approver"):
+        raise ApplyRefused("approver-not-as-judged",
+                           "the decision's approver must be recorded as judged, with "
+                           "no surrounding whitespace")
+    if not isinstance(entry.get("at"), str) or not _instant(entry["at"]):
+        raise ApplyRefused("bad-at", f"`at` must be a UTC instant to the second, as "
+                                     f"{_now()!r} is, not {entry.get('at')!r}")
+    # `_instant` checks the FORM; this checks the VALUE. A well-formed `at` far in the
+    # future (the reported hole accepted `2999-01-01...`) is a bad envelope: a decision
+    # signed elsewhere cannot have been taken after now. See `AT_FUTURE_SKEW`.
+    skew_limit = datetime.fromisoformat(_now()) + AT_FUTURE_SKEW
+    if datetime.fromisoformat(entry["at"]) > skew_limit:
+        raise ApplyRefused("bad-at", f"`at` {entry['at']!r} is after now - a decision "
+                                     f"cannot have been signed in the future (beyond "
+                                     f"{AT_FUTURE_SKEW} of clock skew)")
+    if not isinstance(entry.get("notes"), str) or len(entry["notes"]) > APPLIED_NOTES_MAX:
+        raise ApplyRefused("bad-notes", f"`notes` is text of at most "
+                                        f"{APPLIED_NOTES_MAX} characters")
+    if ctx["mode"] != "dsse":
+        raise ApplyRefused("not-dsse",
+                           f"this repository resolves signing: {ctx['mode']}, so a "
+                           f"decision signed elsewhere has nothing to be held to - "
+                           f"it is applied only under signing: dsse")
+    if entry["hash"] != entry_hash(entry):
+        raise ApplyRefused("hash-mismatch", "the entry's hash does not match its contents")
+    try:
+        from securesystemslib.dsse import Envelope
+        from securesystemslib.signer import Key
+    except ImportError:
+        raise ApplyRefused("no-verifier", "the signing library is not installed here "
+                                          "(the `sdlc` extra), so the envelope cannot "
+                                          "be checked")
+    block = entry.get("signature")
+    if not isinstance(block, dict) or set(block) != SIGNATURE_KEYS:
+        raise ApplyRefused("bad-signature", f"a signature block holds exactly "
+                                            f"{', '.join(sorted(SIGNATURE_KEYS))}")
+    if why := signature_problem(entry, Envelope, Key):
+        raise ApplyRefused("bad-signature", why)
+    # The envelope verifies, but `canonical_payload` excludes `signature`, so bytes
+    # NESTED in the block are covered by neither the hash nor the DSSE payload. Rebuild
+    # the block from its own parsed envelope and key: anything that is not the envelope,
+    # the public key or the keyid does not survive, so smuggled extras are refused here
+    # and the line that gets written is the rebuilt one.
+    rebuilt = _rebuilt_signature(block, Envelope, Key)
+    if _canon(rebuilt) != _canon(block):
+        raise ApplyRefused("bad-signature",
+                           "the signature block carries bytes beyond the envelope, "
+                           "public key and keyid, which nothing here hashes or signs")
+    entry = {**entry, "signature": rebuilt}
+    # A consumer that delivers at least once may apply the same entry twice. If this
+    # exact line (its rebuilt bytes included) is already in the chain, a repeat is a
+    # no-op: return it with no second feedback row, event or status move. A line that
+    # shares its hash but not its bytes is a DIFFERENT decision (the signature is
+    # outside the hash) and falls through to the checks below, which refuse it.
+    for stored in ctx["chain"]:
+        if stored.get("hash") == entry["hash"] and _canon(stored) == _canon(entry):
+            return entry
+    if entry["prev"] != fresh["prev"]:
+        raise ApplyRefused("prev-moved",
+                           f"the entry links to {entry['prev']!r}, and the chain's tip "
+                           f"is now {fresh['prev']!r} - another entry was recorded "
+                           f"since it was prepared")
+    if _canon(entry["artifacts"]) != _canon(fresh["artifacts"]):
+        moved = sorted(rel for rel in set(entry["artifacts"]) | set(fresh["artifacts"])
+                       if entry["artifacts"].get(rel) != fresh["artifacts"].get(rel))
+        raise ApplyRefused("artifact-drift", "the artifacts the decision is about are "
+                                             "not the bytes here now: " + ", ".join(moved))
+    body = {k: v for k, v in entry.items() if k not in DECISION_FIELDS}
+    # Bytes, not Python equality: `0 == False == 0.0` in Python and not in the line.
+    if _canon(body) != _canon(fresh):
+        differ = sorted(k for k in set(body) | set(fresh)
+                        if k not in body or k not in fresh
+                        or _canon(body[k]) != _canon(fresh[k]))
+        raise ApplyRefused("field-mismatch",
+                           "the entry differs from what this repository would record "
+                           "now in: " + ", ".join(differ) + " (or it was forged, or "
+                           "sent to the wrong repository or run)")
+
+    from tools.sdlc import feedback as corrections   # local: see `record`
+    verdict, approver = entry["verdict"], entry["approver"]
+    if why := corrections.gate_row_refusal(target, run_id, gate):
+        raise ApplyRefused("feedback-unwritable", why)
+    # After every comparison, as in `record`: a refused decision leaves no trace.
+    try:
+        corrections.capture(target, run_id, gate, verdict, approver, entry["notes"])
+    except Exception as exc:                        # noqa: BLE001 - classed, chained
+        raise ApplyRefused("capture-failed", str(exc)) from exc
+    # The capture ran code that is not this function's: ask for the tip again, so a
+    # line appended meanwhile cannot leave two entries naming one `prev`.
+    try:
+        tip = _tip(_appendable_chain(target, run_id))
+    except Exception as exc:                        # noqa: BLE001 - classed, chained
+        raise ApplyRefused("chain-unreadable", str(exc)) from exc
+    if tip != entry["prev"]:
+        raise ApplyRefused("prev-moved", f"another entry was recorded while this one was "
+                                         f"being applied: the tip is now {tip!r}")
+    _write_entry(target, run_id, entry, step=ctx["gate_phase"], forced=False)
+    _move_run(target, run_id, gate, verdict, approver)
+    return entry
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
