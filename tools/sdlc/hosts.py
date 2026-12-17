@@ -114,6 +114,8 @@ def _split(url: str) -> tuple[str, str, str, str]:
         origin = f"{host}:{port}" if port and parts.scheme.lower() == "https" else host
         return host, parts.path, (parts.username or "").lower(), origin
     head, colon, path = text.partition(":")
+    # git's rule, which `sdlc-init.py`'s `address_host` also applies (Tier 0 cannot
+    # import this): a slash before the colon is a path, one letter is a Windows drive
     if colon and "/" not in head and "\\" not in head and len(head) > 1:
         user, _, host = head.rpartition("@")  # scp form [user@]host:path
         return host.lower(), path, user.lower(), host.lower()
@@ -127,9 +129,19 @@ def _parts(path: str) -> list[str]:
     return [p for p in named if p]
 
 
+def pr_number(number: int | str) -> int:
+    """A pull request's number from `--pr`: ASCII digits, after an optional `#` or `!`.
+    Not `str.isdigit()`, which is true for a superscript (`int()` then raises) and for
+    other scripts' digits (`int()` then reads a number the host never used)."""
+    text = str(number).strip().lstrip("#!")
+    if not re.fullmatch(r"[0-9]+", text):
+        raise HostError(f"{number!r} is not a pull request number")
+    return int(text)
+
+
 def _known(host: str) -> str:
     """The kind a public host is known by, or ""."""
-    if host == "github.com" or host.endswith("github.com"):  # release.repo_of's own rule
+    if host == "github.com" or host.endswith(".github.com"):  # github.com or a name under it
         return "github"
     if host == "gitlab.com":
         return "gitlab"
@@ -196,6 +208,10 @@ def place(url: str, kind: str = "", api_url: str = "") -> Place:
     if found == "gitlab":
         return _gitlab(host, origin, parts, api, url)
     if found == "bitbucket":
+        if api:
+            raise HostError(f"--api-url is not used for Bitbucket Cloud: its API is "
+                            f"{BITBUCKET_API} whatever is given, so a token sent "
+                            f"elsewhere would go to a third party")
         if len(parts) != 2:
             raise HostError(f"the remote {url!r} is not workspace/repository on Bitbucket")
         return Place("bitbucket", host, tuple(parts), api or BITBUCKET_API)
@@ -475,10 +491,7 @@ class Host:
         raise HostError(self.NO_LOGS)
 
     def _number(self, number: int | str) -> int:
-        text = str(number).strip().lstrip("#!")
-        if not text.isdigit():
-            raise HostError(f"{number!r} is not a pull request number")
-        return int(text)
+        return pr_number(number)
 
 
 #: GitLab job and pipeline statuses (`api/jobs`, `api/pipelines`).
@@ -534,7 +547,10 @@ class GitLab(Host):
             made, _ = self.api.call("POST", self.create_path, body=payload)
         except HostError as exc:
             # how GitLab says "there is one already" is not documented: look, once
-            existing = self.find_pr(branch)
+            try:
+                existing = self.find_pr(branch)
+            except HostError:
+                existing = None  # the look's own refusal is not why the POST failed
             if existing is None:
                 raise exc from None
             return {"url": existing["url"]}
@@ -571,7 +587,11 @@ class GitLab(Host):
             pipe = listed[pid]
             key = (str(pipe.get("source") or ""), str(pipe.get("ref") or ""))
             if key in counted:
-                continue  # superseded by a newer one of the same source and ref
+                # Superseded by a newer one of the same source and ref. A merge request's
+                # own list documents no `source` (""), but its pipelines run on that
+                # merge request's refs, which no other source uses, and one for an
+                # earlier head is dropped below: only a re-run of the same head folds.
+                continue
             if pipe.get("sha") != head:
                 # a merged-results pipeline runs on a temporary merge of this head;
                 # one on an earlier push's commit does not count
@@ -689,7 +709,10 @@ class BitbucketCloud(Host):
         try:
             made, _ = self.api.call("POST", self.create_path, body=payload)
         except HostError as exc:
-            existing = self.find_pr(branch)
+            try:
+                existing = self.find_pr(branch)
+            except HostError:
+                existing = None  # the look's own refusal is not why the POST failed
             if existing is None:
                 raise exc from None
             return {"url": existing["url"]}
@@ -775,7 +798,10 @@ class BitbucketDataCenter(Host):
         try:
             made, _ = self.api.call("POST", self.create_path, body=payload)
         except HostError as exc:
-            existing = self.find_pr(branch)
+            try:
+                existing = self.find_pr(branch)
+            except HostError:
+                existing = None  # the look's own refusal is not why the POST failed
             if existing is None:
                 raise exc from None
             return {"url": existing["url"]}
@@ -874,7 +900,10 @@ class AzureDevOps(Host):
         try:
             made, _ = self.api.call("POST", self.create_path, self._q(), payload)
         except HostError as exc:
-            existing = self.find_pr(branch)
+            try:
+                existing = self.find_pr(branch)
+            except HostError:
+                existing = None  # the look's own refusal is not why the POST failed
             if existing is None:
                 raise exc from None
             return {"url": existing["url"]}

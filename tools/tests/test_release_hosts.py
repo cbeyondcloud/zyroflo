@@ -120,6 +120,12 @@ def _repo(tmp_path: Path, url: str) -> Path:
     return r
 
 
+def _bb_place(base: str) -> H.Place:
+    """Bitbucket Cloud aimed at a loopback fake. Built directly: `place` refuses an
+    `--api-url` for Bitbucket Cloud (review M2), whose API is one address."""
+    return H.Place("bitbucket", "bitbucket.org", ("ws", "app"), base + "/2.0")
+
+
 def _token_never_leaves_the_header(fake: Fake) -> None:
     assert fake.seen, "the fake was never asked anything"
     for seen in fake.seen:
@@ -254,7 +260,7 @@ def test_each_host_sends_the_token_in_its_documented_header(tokens, fake):
     cases = [
         (H.place("https://gitlab.com/group/app.git", "", fake.base + "/api/v4"),
          ("PRIVATE-TOKEN", TOKEN)),
-        (H.place("https://bitbucket.org/ws/app.git", "", fake.base + "/2.0"),
+        (_bb_place(fake.base),
          ("Authorization", f"Bearer {TOKEN}")),
         (H.place("https://scm.acme.internal/scm/PROJ/app.git", "bitbucket-dc",
                  fake.base + "/rest"), ("Authorization", f"Bearer {TOKEN}")),
@@ -284,7 +290,7 @@ def test_a_redirect_is_not_followed_so_the_token_goes_nowhere_else(tokens, fake)
 def test_a_next_page_on_another_origin_is_refused(tokens, fake):
     fake.on("GET", "/2.0/repositories/ws/app/pullrequests",
             {"values": [], "next": "https://evil.invalid/2.0/page2"})
-    placed = H.place("https://bitbucket.org/ws/app.git", "", fake.base + "/2.0")
+    placed = _bb_place(fake.base)
     with pytest.raises(H.HostError) as exc:
         H.connect(placed).find_pr("sdlc/r1")
     assert "next page" in str(exc.value)
@@ -309,7 +315,8 @@ def test_no_host_can_send_anything_but_a_read_or_the_one_open(tokens, fake):
                            ("https://bitbucket.org/ws/app.git", "", "/2.0"),
                            ("https://scm.acme.internal/scm/P/app.git", "bitbucket-dc", "/rest"),
                            ("https://dev.azure.com/acme/F/_git/app", "", "/acme")):
-        host = H.connect(H.place(url, kind, fake.base + api))
+        host = H.connect(_bb_place(fake.base) if "bitbucket.org" in url
+                         else H.place(url, kind, fake.base + api))
         for method, path in (("PUT", host.create_path + "/1/merge"),
                              ("POST", host.create_path + "/1/merge"),
                              ("PATCH", host.create_path + "/1"),
@@ -458,7 +465,7 @@ R_BB = "/2.0/repositories/ws/app"
 
 
 def _bitbucket(fake: Fake) -> H.Host:
-    return H.connect(H.place("https://bitbucket.org/ws/app.git", "", fake.base + "/2.0"))
+    return H.connect(_bb_place(fake.base))
 
 
 def _bb_pr(fake: Fake, statuses: list[dict]) -> None:
@@ -764,3 +771,97 @@ def test_the_cli_help_names_the_hosts_and_says_they_are_untried(tmp_path):
     for word in ("GitLab", "Bitbucket Cloud", "Bitbucket Data Center", "Azure DevOps",
                  "--host-kind", "--api-url", H.UNTRIED):
         assert word in flat, word
+
+
+# ── the Z4 review's fixes ───────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("number", ["\u00b2", "\u0661\u0662", "\u096a", "1\u00b2"])
+def test_a_digit_int_cannot_read_is_not_a_pull_request_number(tokens, number):
+    """Review M1: `str.isdigit()` is true for a superscript or an Arabic-Indic digit, so
+    `int()` then raised - an internal error - or sent a number the host never used."""
+    host = H.connect(H.place("https://gitlab.com/group/app.git", "",
+                             "http://127.0.0.1:9/api/v4"))
+    with pytest.raises(H.HostError) as exc:
+        host._number(number)
+    assert "is not a pull request number" in str(exc.value)
+
+
+def test_the_cli_refuses_a_unicode_digit_pr_as_a_usage_error(tmp_path):
+    """Review M1, as a person sees it: a refusal and exit 2, never a traceback's
+    `ValueError` at exit 3. Refused before anything is asked of the host."""
+    repo = _repo(tmp_path, "https://gitlab.com/group/app.git")
+    proc = _spawn(repo, "--checks", "--pr", "\u00b2", "--api-url",
+                  "http://127.0.0.1:9/api/v4", env={"AGENTIC_GITLAB_TOKEN": TOKEN})
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert "is not a pull request number" in proc.stderr
+    assert "ValueError" not in proc.stdout + proc.stderr
+
+
+def test_bitbucket_cloud_takes_no_api_url():
+    """Review M2: Bitbucket Cloud's API is one address; `--api-url` sent its token to
+    any https host a person (or a script) named."""
+    with pytest.raises(H.HostError) as exc:
+        H.place("https://bitbucket.org/ws/app.git", "", "https://evil.example/2.0")
+    assert "--api-url" in str(exc.value) and H.BITBUCKET_API in str(exc.value)
+
+
+@pytest.mark.parametrize("url", ["https://notgithub.com/acme/app.git",
+                                 "git@evilgithub.com:acme/app.git"])
+def test_a_name_that_merely_ends_in_github_com_is_not_github(url):
+    """Review M10: a new module carried `release.repo_of`'s suffix rule, so
+    `notgithub.com` was placed as GitHub. github.com, or a name under it, only."""
+    with pytest.raises(H.HostError):
+        H.place(url)
+    assert H.place("ssh://git@ssh.github.com:443/acme/app.git").kind == "github"
+
+
+def test_checks_with_logs_asks_the_host_for_the_checks_once(fake, tmp_path):
+    """Review M10: `--checks --logs` read the checks twice - double the traffic, and a
+    check that changed state between the two reads lost its log in silence."""
+    repo = _repo(tmp_path, "https://gitlab.com/group/app.git")
+    _gitlab_mr(fake, [_job("test", "failed", id_=77)], "failed")
+    fake.on("GET", f"{P_GL}/jobs/77/trace", b"AssertionError: boom\n")
+    proc = _spawn(repo, "--checks", "--logs", "--pr", "1", "--api-url",
+                  fake.base + "/api/v4", env={"AGENTIC_GITLAB_TOKEN": TOKEN})
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "AssertionError: boom" in proc.stdout
+    asked = [s for s in fake.seen if s["path"] == f"{P_GL}/pipelines/47/jobs"]
+    assert len(asked) == 1, [s["path"] for s in fake.seen]
+
+
+def test_the_written_verdict_says_the_host_is_untried(fake, tmp_path):
+    """Review M10: `80-ci.json`, which `stage.verify` reads, and `--json` said nothing
+    of "not yet run against a live host"; only the printed line did."""
+    repo = _repo(tmp_path, "https://gitlab.com/group/app.git")
+    _gitlab_mr(fake, [_job("test", "success")])
+    out = tmp_path / "out"
+    proc = _spawn(repo, "--checks", "--json", "--pr", "1", "--out", str(out),
+                  "--api-url", fake.base + "/api/v4", env={"AGENTIC_GITLAB_TOKEN": TOKEN})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    written = json.loads((out / R.RESULT).read_text(encoding="utf-8"))
+    printed = json.loads(proc.stdout[proc.stdout.index("{"):])
+    for found in (written, printed):
+        assert found["host"] == {"kind": "gitlab", "label": "GitLab", "live": False,
+                                 "note": H.UNTRIED}, found
+
+
+def test_a_failed_open_on_bitbucket_says_the_hosts_refusal(tokens, fake):
+    """Review M10: the "is there one already" look after a failed POST raised its own
+    refusal for a branch it cannot quote, hiding why the host refused the POST."""
+    fake.on("GET", R_BB, {"full_name": "ws/app", "mainbranch": {"name": "main"}})
+    fake.on("POST", f"{R_BB}/pullrequests", {"error": {"message": "branch not found"}},
+            400)
+    with pytest.raises(H.HostError) as exc:
+        _bitbucket(fake).open_pr('sdlc/"r1', "T", "B")
+    assert "400" in str(exc.value), str(exc.value)
+    assert "cannot be looked for" not in str(exc.value)
+
+
+def test_the_p8_procedure_names_the_host_flags():
+    """Review M9: the SOP a run follows gave only GitHub's command, which a self-managed
+    GitLab refuses."""
+    sop = " ".join((ROOT / "sdlc" / "stages" / "P8-release.md")
+                   .read_text(encoding="utf-8").split())
+    assert "--host-kind" in sop and "--api-url" in sop
+    assert H.UNTRIED in sop

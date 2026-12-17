@@ -597,7 +597,7 @@ def verdict(rows: list[dict]) -> dict:
 
 def logs_for(target: Path, pr: int | str, names: list[str],
              remote: str = "origin", *, host: str = "",
-             api_url: str = "") -> dict[str, str]:
+             api_url: str = "", rows: list[dict] | None = None) -> dict[str, str]:
     """The failing jobs' output, because *"CI is red"* is not actionable and a
     log is. This is what P4 is handed when the phase routes back.
 
@@ -608,16 +608,19 @@ def logs_for(target: Path, pr: int | str, names: list[str],
     error, because P4 would act on it. Every sweep hardens the line it is
     looking at and leaves its neighbours; this was that class, committed by the
     change that was fixing that class.
+
+    `rows`: the checks the verdict was read from, when the caller has them - asked
+    again, a check that changed state in between would lose its log.
     """
     out: dict[str, str] = {}
     if (found := rest_host(Path(target), remote, host, api_url)) is not None:
         # A host that documents no log REFUSES here rather than handing P4 a
         # string that is not the log - this function's own lesson.
-        for row in _asked(found.checks, pr):
+        for row in (rows if rows is not None else _asked(found.checks, pr)):
             if str(row.get("name")) in names:
                 out[str(row.get("name"))] = _asked(found.log, row).strip()[:20000]
         return out
-    for row in check_rows(Path(target), pr, remote):
+    for row in (rows if rows is not None else check_rows(Path(target), pr, remote)):
         if str(row.get("name")) not in names:
             continue
         link = str(row.get("link") or "")
@@ -1146,8 +1149,16 @@ def _main(argv: list[str] | None = None) -> int:
         if not args.pr:
             print("refused: --checks needs --pr", file=sys.stderr)
             return 2
-        where = {"host": args.host_kind, "api_url": args.api_url}
-        on = rest_host(target, args.remote, **where)
+        seam = {"host": args.host_kind, "api_url": args.api_url}
+        on = rest_host(target, args.remote, **seam)
+        if on is not None:
+            # Review M1: a usage error, said before the host is asked anything. Only on
+            # a REST host: `gh` also takes a URL or a branch name for --pr.
+            try:
+                githosts.pr_number(args.pr)
+            except githosts.HostError as exc:
+                print(f"refused: --pr: {exc}", file=sys.stderr)
+                return 2
         if args.logs and on is not None and githosts.no_logs(on.placed.kind):
             # Refused BEFORE anything is asked, so a person is not handed a verdict
             # with a hole where the log was promised.
@@ -1156,19 +1167,26 @@ def _main(argv: list[str] | None = None) -> int:
             return 2
         # T506: `--remote` reaches both. Dropped, they asked `origin`, which on a
         # fork is another repository's pull request under the same number.
-        rows = check_rows(target, args.pr, args.remote, **where)
+        rows = check_rows(target, args.pr, args.remote, **seam)
         found = verdict(rows)
+        if on is not None:
+            # Review M10: the evidence says what the printed line says.
+            found["host"] = {"kind": on.placed.kind, "label": on.label, "live": False,
+                             "note": githosts.UNTRIED}
         if args.logs and found["failed"]:
+            # On a REST host, the rows the verdict was read from (review M10): asked
+            # once, so a check that changes state meanwhile cannot lose its log. The
+            # `gh` path is left as it was.
             found["logs"] = logs_for(target, args.pr, found["failed"], args.remote,
-                                     **where)
+                                     rows=rows if on is not None else None, **seam)
         if args.out:
-            where = Path(args.out)
-            where.mkdir(parents=True, exist_ok=True)
-            (where / RESULT).write_text(
+            out_dir = Path(args.out)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / RESULT).write_text(
                 json.dumps({"schema_version": SCHEMA_VERSION, **found},
                            indent=2, sort_keys=True) + "\n",
                 encoding="utf-8", newline="\n")
-            print(f"wrote {where / RESULT}")
+            print(f"wrote {out_dir / RESULT}")
         if args.json:
             print(json.dumps(found, indent=2, sort_keys=True))
         else:
