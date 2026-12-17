@@ -39,6 +39,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import NamedTuple
+from urllib.parse import urlsplit
 
 # Console output stays ASCII, but reconfigure to UTF-8 anyway so paths with
 # non-ASCII characters never crash on a Windows cp1252 terminal.
@@ -3555,7 +3557,8 @@ _NO_LEDGER_EMITTER = (f"this is a standalone sdlc-init.py with no "
 def no_ledger_gate_reason(root: Path, harness: Path | None = None, *,
                           github_planned: bool = False,
                           harness_side: bool = True,
-                          standalone: bool = False) -> str | None:
+                          standalone: bool = False,
+                          ci: "CiDecision | None" = None) -> str | None:
     """Why this install ships no CI ledger gate, or None when it does.
 
     `harness_side=False` asks the repository's side alone (T706): whether an install
@@ -3569,22 +3572,42 @@ def no_ledger_gate_reason(root: Path, harness: Path | None = None, *,
     `github_planned`: this run writes a file under `.github/`, so the tree it leaves has
     one (T518). The same command run twice must leave one tree, and deciding on the tree
     as found installed the gate only on the second run.
+
+    `ci` (T729): the CI host decision, `decide_ci_host`'s when not given. A host with
+    no CI of its own (Bitbucket Data Center) ships the check alone: None here, and its
+    row's NOTE says what runs it.
     """
     if harness_side and (reason := no_ledger_emitter_reason(harness)):
         return reason
     if standalone:
         return _NO_LEDGER_EMITTER
-    if not github_planned and not (root / ".github").is_dir():
+    ci = ci or decide_ci_host(root, github_planned=github_planned)
+    if ci.reason:
+        return ci.reason
+    if ci.host is None:
         # The way through, in the cadence jobs' words (batch-6 review B6-3).
         return (f"{root} has no .github/ - the gate is a GitHub Actions workflow. If "
                 f"this repository runs GitHub Actions, create .github/ at its root and "
-                f"re-run")
+                f"re-run; {_OTHER_HOST_HINT}")
+    spec = CI_HOSTS[ci.host]
+    if spec.ledger == ():
+        return (f"there is no ledger check template for {spec.label} yet - this "
+                f"installer writes the check's CI files for "
+                f"{_hosts_with('ledger')} only")
     return None
 
 
-def ledger_gate_ops(root: Path, harness: Path | None = None) -> list[dict]:
-    """The two files that make a tampered ledger unmergeable: the self-contained check,
-    and the workflow that runs it on every pull request.
+def _hosts_with(field: str) -> str:
+    """The labels of the hosts whose row has a `field` template, for a refusal."""
+    names = [spec.label for spec in CI_HOSTS.values() if getattr(spec, field)]
+    return ", ".join(names[:-1]) + " and " + names[-1] if len(names) > 1 else names[0]
+
+
+def ledger_gate_ops(root: Path, harness: Path | None = None,
+                    ci_host: str = "github") -> list[dict]:
+    """The files that make a tampered ledger unmergeable: the self-contained check,
+    and the CI file(s) of `ci_host` that run it on every pull request (T729: none for a
+    host with no CI of its own).
 
     The check is produced by SPAWNING the harness's own emitter, never by re-implementing
     it here. This file may not import `tools/` — that is the constraint keeping Tier 0
@@ -3613,7 +3636,13 @@ def ledger_gate_ops(root: Path, harness: Path | None = None) -> list[dict]:
                            + (f": {detail[-1]}" if detail else ""))
         body = out.read_text(encoding="utf-8")
     return [plan_op(root, LEDGER_CHECK_REL, body),
-            plan_op(root, LEDGER_WORKFLOW_REL, load_template("ledger-check.yml"))]
+            *(plan_op(root, rel, ci_template(name))
+              for rel, name in CI_HOSTS[ci_host].ledger or ())]
+
+
+def ledger_rels(ci_host: str) -> list[str]:
+    """The paths `ledger_gate_ops` writes for `ci_host`, the check first."""
+    return [LEDGER_CHECK_REL, *(rel for rel, _ in CI_HOSTS[ci_host].ledger or ())]
 
 
 # ── the pipeline diagram (T450c) ─────────────────────────────────────────────
@@ -3834,21 +3863,29 @@ def _root_outside_checkout_reason(root: Path, workspace: Path, flag: str,
 def no_snapshot_job_reason(root: Path, workspace: Path | None,
                            harness: Path | None = None, *,
                            github_planned: bool = False,
-                           harness_side: bool = True) -> str | None:
+                           harness_side: bool = True,
+                           ci: "CiDecision | None" = None) -> str | None:
     """Why this install ships no weekly snapshot, or None when it does.
 
     The same three conditions the replay job needs, and for the same reasons -
     stated here rather than shared, because a future divergence between the two
     jobs would otherwise be silent. What differs is the last one's wording: this
     job BUILDS, so a workspace it cannot name is a job that fails every week.
-    `github_planned` and `harness_side` are `no_ledger_gate_reason`'s (T518, T706).
+    `github_planned`, `harness_side` and `ci` are `no_ledger_gate_reason`'s (T518,
+    T706, T729).
     """
-    if not github_planned and not (root / ".github").is_dir():
+    ci = ci or decide_ci_host(root, github_planned=github_planned)
+    if ci.reason:
+        return ci.reason
+    if ci.host is None:
         # Batch-6 review B6-3: asked for by name, this job never lands however often
         # the command is re-run, so the refusal says how to get it.
         return (f"{root} has no .github/ - the snapshot is a GitHub Actions workflow. "
                 f"If this repository runs GitHub Actions, create .github/ at its root "
-                f"and re-run.")
+                f"and re-run; {_OTHER_HOST_HINT}.")
+    if CI_HOSTS[ci.host].snapshot is None:
+        return (f"there is no weekly snapshot template for {CI_HOSTS[ci.host].label} - "
+                f"this installer writes that job for {_hosts_with('snapshot')} only")
     if harness_side and not harness_repo_slug(harness):
         return ("this harness clone has no github.com `origin`, so the workflow "
                 "has no repository to check the harness out FROM - and a URL "
@@ -3865,38 +3902,75 @@ def no_snapshot_job_reason(root: Path, workspace: Path | None,
 def snapshot_job_ops(root: Path, workspace: Path | None,
                      harness: Path | None = None, *,
                      github_planned: bool = False,
-                     harness_side: bool = True) -> list[dict]:
-    """The weekly snapshot workflow, or one blocked op carrying the reason."""
+                     harness_side: bool = True,
+                     ci: "CiDecision | None" = None) -> list[dict]:
+    """The weekly snapshot job, or one blocked op carrying the reason."""
+    ci = ci or decide_ci_host(root, github_planned=github_planned)
     reason = no_snapshot_job_reason(root, workspace, harness,
                                     github_planned=github_planned,
-                                    harness_side=harness_side)
+                                    harness_side=harness_side, ci=ci)
+    out, name = _job_files(ci, "snapshot", SNAPSHOT_WORKFLOW_REL)
     if reason:
-        return [{"rel": SNAPSHOT_WORKFLOW_REL, "status": "blocked",
-                 "path": root / SNAPSHOT_WORKFLOW_REL, "content": None,
-                 "cause": BLOCKED_NO_SNAPSHOT_JOB, "reason": reason}]
+        return [_blocked_job_op(root, out, "weekly graph snapshot", BLOCKED_NO_SNAPSHOT_JOB, reason)]
     rel = workspace_rel_for_job(root, workspace)
-    body = (load_template("snapshot-publish.yml")
+    body = (ci_template(name)
             .replace("@@HARNESS_REPO@@", harness_repo_slug(harness))
             .replace("@@WORKSPACE_REL@@", rel))
-    return [plan_op(root, SNAPSHOT_WORKFLOW_REL, body)]
+    return [plan_op(root, out, body)]
+
+
+def _job_files(ci: CiDecision, field: str,
+               fallback: str) -> tuple[str | None, str]:
+    """(the path, the template) of a scheduled job for the decided host. Where no host
+    was placed and nothing refused one, the GitHub path, as every release before T729
+    named it; where the decided host has no such job, or a host was refused, None: a
+    path the repository will never have is not named to it (review M4)."""
+    if ci.host is None:
+        return (fallback, "") if ci.reason is None else (None, "")
+    job = getattr(CI_HOSTS[ci.host], field)
+    return job if job else (None, "")
+
+
+#: The key a blocked op carries when it names no path (review M4): a scheduled job the
+#: decided host has no template for. Left out of every set of paths the installer owns.
+NO_PATH = "_no_path"
+
+
+def _blocked_job_op(root: Path, rel: str | None, label: str, cause: str,
+                    reason: str) -> dict:
+    """A scheduled job's blocked op: at its path, or - with no path to name - under its
+    label in brackets, marked `NO_PATH`."""
+    if rel is not None:
+        return {"rel": rel, "status": "blocked", "path": root / rel, "content": None,
+                "cause": cause, "reason": reason}
+    return {"rel": f"({label})", "status": "blocked", "path": None, "content": None,
+            "cause": cause, "reason": reason, NO_PATH: True, "label": label}
 
 
 def no_replay_job_reason(root: Path, workspace: Path | None,
                          harness: Path | None = None, *,
                          github_planned: bool = False,
-                         harness_side: bool = True) -> str | None:
+                         harness_side: bool = True,
+                         ci: "CiDecision | None" = None) -> str | None:
     """Why this install ships no nightly replay, or None when it does.
 
     Split from the doing of it for `no_ledger_gate_reason`'s reason: a dry run
     must report the same decision, and a job that silently fails to install is
     the shape of failure this repository keeps finding in its own tools.
-    `github_planned` and `harness_side` are that function's too (T518, T706).
+    `github_planned`, `harness_side` and `ci` are that function's too (T518, T706,
+    T729).
     """
-    if not github_planned and not (root / ".github").is_dir():
+    ci = ci or decide_ci_host(root, github_planned=github_planned)
+    if ci.reason:
+        return ci.reason
+    if ci.host is None:
         # Batch-6 review B6-3, as for the snapshot.
         return (f"{root} has no .github/ - the replay is a GitHub Actions workflow. "
                 f"If this repository runs GitHub Actions, create .github/ at its root "
-                f"and re-run.")
+                f"and re-run; {_OTHER_HOST_HINT}.")
+    if CI_HOSTS[ci.host].replay is None:
+        return (f"there is no nightly replay template for {CI_HOSTS[ci.host].label} - "
+                f"this installer writes that job for {_hosts_with('replay')} only")
     if harness_side and not harness_repo_slug(harness):
         return ("this harness clone has no github.com `origin`, so the workflow "
                 "has no repository to check the harness out FROM - and a URL "
@@ -3913,20 +3987,331 @@ def no_replay_job_reason(root: Path, workspace: Path | None,
 def replay_job_ops(root: Path, workspace: Path | None,
                    harness: Path | None = None, *,
                    github_planned: bool = False,
-                   harness_side: bool = True) -> list[dict]:
-    """The nightly replay workflow, or one blocked op carrying the reason."""
+                   harness_side: bool = True,
+                   ci: "CiDecision | None" = None) -> list[dict]:
+    """The nightly replay job, or one blocked op carrying the reason."""
+    ci = ci or decide_ci_host(root, github_planned=github_planned)
     reason = no_replay_job_reason(root, workspace, harness,
                                   github_planned=github_planned,
-                                  harness_side=harness_side)
+                                  harness_side=harness_side, ci=ci)
+    out, name = _job_files(ci, "replay", REPLAY_WORKFLOW_REL)
     if reason:
-        return [{"rel": REPLAY_WORKFLOW_REL, "status": "blocked",
-                 "path": root / REPLAY_WORKFLOW_REL, "content": None,
-                 "cause": BLOCKED_NO_REPLAY_JOB, "reason": reason}]
+        return [_blocked_job_op(root, out, "nightly corpus replay", BLOCKED_NO_REPLAY_JOB, reason)]
     rel = workspace_rel_for_job(root, workspace)
-    body = (load_template("corpus-replay.yml")
+    body = (ci_template(name)
             .replace("@@HARNESS_REPO@@", harness_repo_slug(harness))
             .replace("@@WORKSPACE_REL@@", rel))
-    return [plan_op(root, REPLAY_WORKFLOW_REL, body)]
+    return [plan_op(root, out, body)]
+
+
+# ── the CI host (T729) ───────────────────────────────────────────────────────
+#: The ledger check and the two scheduled jobs are CI files, and which CI runs them is
+#: the repository's host's: GitHub Actions, GitLab CI, Bitbucket Pipelines or Azure
+#: Pipelines. Bitbucket Data Center has no CI of its own (a Jenkins or Bamboo job runs
+#: the check). The host is placed from the `origin` remote's address and the CI files
+#: the repository has, or named with `--ci-host`; a repository whose only signal is a
+#: `.github/` directory is placed as every release before this one placed it.
+#:
+#: Each host is ONE row here: a host's templates and the NOTE that says how its check
+#: becomes required. A new host, or a template for one, is a row - the deciding code
+#: below never names one.
+
+
+class CiHost(NamedTuple):
+    #: what a person reads: "GitHub", "GitLab", ...
+    label: str
+    #: the CI files that place this host when a repository has one (a file or a folder)
+    files: tuple[str, ...]
+    #: the ledger check's CI files, (path in the target, template) each; () when this
+    #: installer has no template for the host yet; None when the host has no CI at all
+    ledger: tuple[tuple[str, str], ...] | None
+    #: the nightly corpus replay's and the weekly snapshot's (path, template), or None
+    replay: tuple[str, str] | None
+    snapshot: tuple[str, str] | None
+    #: the NOTE when the check is installed: what makes it REQUIRED
+    installed_note: str
+    #: False for a host whose templates have never run on a live host
+    run_live: bool
+
+
+#: The command a CI job runs, for a host the installer writes no CI file for. The base
+#: and the branch are the pull request's; the clone needs the whole history.
+LEDGER_CHECK_COMMAND = ("python .sdlc/ledger_check.py --ledger --target . "
+                        "--base <the pull request's target commit> "
+                        "--branch <its source branch>")
+
+#: Every template a CI host's row names. Iterated by `ci_template` - the one call site
+#: the bundler (`_loaded_template_names`) reads - so a row's template is never left out
+#: of a bundle.
+CI_TEMPLATE_FILES = ["ledger-check.yml", "corpus-replay.yml", "snapshot-publish.yml"]
+
+CI_HOSTS: dict[str, CiHost] = {
+    "github": CiHost(
+        "GitHub", (".github/workflows",),
+        ledger=((LEDGER_WORKFLOW_REL, "ledger-check.yml"),),
+        replay=(REPLAY_WORKFLOW_REL, "corpus-replay.yml"),
+        snapshot=(SNAPSHOT_WORKFLOW_REL, "snapshot-publish.yml"),
+        installed_note=(f"the ledger gate is installed but not yet REQUIRED - GitHub only "
+                        f"enforces a check a branch protection rule names. See the header "
+                        f"of {LEDGER_WORKFLOW_REL}."),
+        run_live=True),
+    "gitlab": CiHost(
+        "GitLab", (".gitlab-ci.yml", ".gitlab"), ledger=(), replay=None, snapshot=None,
+        installed_note="", run_live=False),
+    "bitbucket": CiHost(
+        "Bitbucket Cloud", ("bitbucket-pipelines.yml",), ledger=(), replay=None,
+        snapshot=None, installed_note="", run_live=False),
+    "bitbucket-dc": CiHost(
+        "Bitbucket Data Center", (), ledger=None, replay=None, snapshot=None,
+        installed_note=(f"the ledger check is installed and nothing runs it yet - "
+                        f"Bitbucket Data Center has no CI of its own, so no CI file was "
+                        f"written. Run `{LEDGER_CHECK_COMMAND}` from a Jenkins or Bamboo "
+                        f"job on every pull request, in a clone with the whole history "
+                        f"(a shallow clone has no base to compare against), and make that "
+                        f"job's result a required merge check on the target branch."),
+        run_live=False),
+    "azure": CiHost(
+        "Azure DevOps", ("azure-pipelines.yml", ".azure-pipelines"), ledger=(),
+        replay=None, snapshot=None, installed_note="", run_live=False),
+}
+#: `--ci-host`'s values: a host, or `none` for a repository whose checks the harness
+#: writes no CI file for.
+CI_HOST_NONE = "none"
+CI_HOST_CHOICES = (*CI_HOSTS, CI_HOST_NONE)
+#: An `origin` whose host no rule below knows: a self-managed server, whose kind is
+#: declared with `--ci-host`, never guessed.
+UNKNOWN_HOST = "unknown"
+#: The hosts known by name. Exact names only: a suffix (`github.com.evil.example`) or a
+#: path (`evil.example/github.com/...`) is not the host.
+_ADDRESS_HOSTS = {
+    "github.com": "github", "www.github.com": "github", "ssh.github.com": "github",
+    "gitlab.com": "gitlab", "altssh.gitlab.com": "gitlab",
+    "bitbucket.org": "bitbucket", "altssh.bitbucket.org": "bitbucket",
+    "dev.azure.com": "azure", "ssh.dev.azure.com": "azure",
+}
+#: Azure DevOps' older organisation hosts, `<org>.visualstudio.com` (and its ssh host).
+_AZURE_SUFFIX = ".visualstudio.com"
+_CI_HOST_REMEDY = f"--ci-host {{{'|'.join(CI_HOST_CHOICES)}}}"
+
+
+def ci_template(name: str) -> str:
+    """The text of the CI template `name`, which a `CI_HOSTS` row names."""
+    for known in CI_TEMPLATE_FILES:
+        if known == name:
+            return load_template(known)
+    raise ValueError(f"{name!r} is not in CI_TEMPLATE_FILES")
+
+
+def address_host(url: str) -> str | None:
+    """The host name an `origin` URL connects to, lower case, or None when it is a local
+    path (which names no host). Both git spellings: a URL with a scheme, split as git
+    splits it, and the scp form `[user@]host:path`. Never the whole URL: one may carry
+    a credential, and this is only ever asked for the host."""
+    text = url.strip()
+    if (not text or re.match(r"^[A-Za-z]:[\\/]", text)
+            or text.startswith(("/", ".", "\\", "~"))):
+        return None
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", text):
+        parts = urlsplit(text)
+        if parts.scheme.lower() == "file":
+            return None
+        try:
+            host = parts.hostname or ""
+        except ValueError:
+            host = ""
+    else:
+        head, colon, _ = text.partition(":")
+        # git's own rule: a slash before the colon is a path, and one letter before it
+        # is a Windows drive (`C:dir`), never an scp host - `tools/sdlc/hosts.py`'s
+        # `_split` answers the same question the same way (it cannot be imported here).
+        if not colon or "/" in head or "\\" in head or len(head) == 1:
+            return None
+        host = head.rpartition("@")[2]
+    return host.lower().rstrip(".")
+
+
+def ci_host_of_address(url: str) -> str | None:
+    """The CI host an `origin` URL places: a `CI_HOSTS` name, `UNKNOWN_HOST` for a host
+    no rule knows (a self-managed server), or None for a local path."""
+    host = address_host(url)
+    if host is None:
+        return None
+    if host in _ADDRESS_HOSTS:
+        return _ADDRESS_HOSTS[host]
+    if host.endswith(_AZURE_SUFFIX) and host != _AZURE_SUFFIX[1:]:
+        return "azure"
+    return UNKNOWN_HOST
+
+
+#: The variables that point git at ANOTHER repository, or add configuration to it, from
+#: the caller's environment: every git hook and `git rebase -x` sets `GIT_DIR`, which
+#: `git -C` does not override (review M3). `GIT_CONFIG*` covers `GIT_CONFIG_PARAMETERS`
+#: (`git -c`) and `GIT_CONFIG_COUNT`/`_KEY_n`/`_VALUE_n`.
+_OTHER_REPOSITORY_VARIABLES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR",
+                               "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                               "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+                               "GIT_PREFIX")
+
+
+def _own_repository_env() -> dict[str, str]:
+    """This process's environment less what would make git read another repository's
+    configuration than the one `-C` names."""
+    return {name: value for name, value in os.environ.items()
+            if name.upper() not in _OTHER_REPOSITORY_VARIABLES
+            and not name.upper().startswith("GIT_CONFIG")}
+
+
+def origin_url(root: Path) -> tuple[str | None, str | None]:
+    """(the `origin` remote's URL, why it could not be read), each None when it does not
+    apply. Asked only of a target that is a repository itself (`root/.git`): the
+    `origin` of a repository the target merely sits in is not the target's address.
+    `git config` exits 1, with nothing printed, for a key that is not set - its
+    documented answer for "no such key"; any other failure is said, never read as no
+    origin. The raw value: an `url.<base>.insteadOf` alias is not expanded, so an alias
+    reads as a host no rule knows - not placed, never guessed. Read with the target's
+    own configuration only (`_own_repository_env`)."""
+    if not (root / ".git").exists():
+        return None, None
+    try:
+        proc = subprocess.run(["git", "-C", str(root), "config", "--get",
+                               "remote.origin.url"], capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=60,
+                              env=_own_repository_env())
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"git could not be run: {exc}"
+    url = (proc.stdout or "").strip()
+    if proc.returncode == 1 and not url:
+        return None, None
+    if proc.returncode != 0 or not url:
+        detail = (proc.stderr or "").strip().splitlines()
+        return None, (f"`git config --get remote.origin.url` exited {proc.returncode}"
+                      + (f": {detail[-1]}" if detail else ""))
+    return url, None
+
+
+def ci_files_present(root: Path) -> dict[str, list[str]]:
+    """{host: the CI files of that host the repository has}, in `CI_HOSTS`' order."""
+    found: dict[str, list[str]] = {}
+    for name, spec in CI_HOSTS.items():
+        hits = [rel for rel in spec.files if os.path.lexists(root / rel)]
+        if hits:
+            found[name] = hits
+    return found
+
+
+class CiDecision(NamedTuple):
+    #: the host the CI files are written for, or None
+    host: str | None
+    #: how it was decided - or why nothing was - for the run's report
+    how: str
+    #: with no host: why there is no ledger check, or None when nothing placed a host at
+    #: all (each job then says what it needs, as every earlier release did)
+    reason: str | None
+    #: named with `--ci-host` (or recorded from it), not placed from the repository
+    explicit: bool = False
+
+
+def decide_ci_host(root: Path, *, explicit: str | None = None,
+                   github_planned: bool = False) -> CiDecision:
+    """Which CI host this install writes for (T729), and how that was decided.
+
+    `explicit`: `--ci-host`'s value (or the recorded one); it wins. Otherwise the
+    `origin` remote's address and the CI files present decide: they must agree, a host
+    no rule knows is never guessed from CI files, and a repository whose only signal is
+    a `.github/` directory - found, or created by this run (`github_planned`, T518) - is
+    GitHub, as it always was. A github.com address alone does not create `.github/`:
+    such a repository is told what every earlier release told it."""
+    if explicit == CI_HOST_NONE:
+        return CiDecision(None, "named with --ci-host none",
+                          "--ci-host none says the harness writes no CI file for this "
+                          "repository", True)
+    if explicit is not None:
+        return CiDecision(explicit, "named with --ci-host", None, True)
+    url, unreadable = origin_url(root)
+    host = address_host(url) if url else None
+    address = (ci_host_of_address(url) if url
+               else UNKNOWN_HOST if unreadable else None)
+    shown = host or (f"unreadable - {unreadable}" if unreadable else "")
+    files = ci_files_present(root)
+    github_dir = github_planned or (root / ".github").is_dir()
+    listed = "; ".join(f"{', '.join(rels)} ({CI_HOSTS[name].label})"
+                       for name, rels in files.items())
+    if address in CI_HOSTS:
+        label = CI_HOSTS[address].label
+        if others := [name for name in files if name != address]:
+            return CiDecision(
+                None, "not placed - the origin remote's address and the CI files "
+                      "disagree",
+                f"the origin remote's address ({shown}) is {label}'s, and this "
+                f"repository has {listed} - the installer does not guess which one runs "
+                f"its checks. Name the host with {_CI_HOST_REMEDY} and re-run"
+                + _installed_gate_hint(root, [address, *others]))
+        if address == "github" and not github_dir:
+            return CiDecision(None, f"not placed - the origin remote's address "
+                                    f"({shown}) is GitHub's, and there is no .github/",
+                              None)
+        return CiDecision(address, f"from the origin remote's address ({shown})"
+                          + (f" and its CI files ({', '.join(files[address])})"
+                             if address in files else ""), None)
+    if address == UNKNOWN_HOST:
+        if github_dir and set(files) <= {"github"}:
+            return CiDecision("github", f"from the .github/ directory (the origin "
+                                        f"remote's address, {shown}, is no host the "
+                                        f"installer knows by name)", None)
+        if files:
+            return CiDecision(
+                None, "not placed - the origin remote's address is no host the "
+                      "installer knows by name",
+                f"the origin remote's address ({shown}) is no host the installer knows "
+                f"by name, and a self-managed server's kind is not guessed from its CI "
+                f"files ({listed}). If it is a self-managed GitLab, Bitbucket Data "
+                f"Center or Azure DevOps Server, say so with --ci-host gitlab, "
+                f"--ci-host bitbucket-dc or --ci-host azure and re-run")
+        return CiDecision(None, f"not placed - the origin remote's address ({shown}) "
+                                f"is no host the installer knows by name, and no CI "
+                                f"file names one", None)
+    if len(files) > 1:
+        return CiDecision(
+            None, "not placed - CI files of more than one host",
+            f"this repository has CI files of more than one host ({listed}) - the "
+            f"installer does not guess which one runs its checks. Name the host with "
+            f"{_CI_HOST_REMEDY} and re-run" + _installed_gate_hint(root, list(files)))
+    if files:
+        (name, rels), = files.items()
+        return CiDecision(name, f"from its CI files ({', '.join(rels)})", None)
+    if github_dir:
+        return CiDecision("github", "from the .github/ directory", None)
+    return CiDecision(None, "not placed - no origin remote names a host, and no CI "
+                            "file does", None)
+
+
+def _installed_gate_hint(root: Path, hosts: list[str]) -> str:
+    """For a decision that places no host (review M6): the ledger CI files of `hosts`
+    already in the tree - an earlier install's, which this run no longer refreshes -
+    each with the flag that keeps it. "" when there is none."""
+    kept = [f"{rel} is already installed here: keep it with --ci-host {name}"
+            for name in hosts
+            for rel, _ in (CI_HOSTS[name].ledger or ())
+            if os.path.lexists(root / rel)]
+    return f". {'; '.join(kept)}" if kept else ""
+
+
+def ci_host_line(ci: CiDecision) -> str:
+    """The report's line for the decision: the host and how it was decided."""
+    if ci.host is None:
+        return f"CI host: {ci.how}"
+    spec = CI_HOSTS[ci.host]
+    live = ("" if spec.run_live
+            else " (no CI file is written for it; the check is not yet run against a "
+                 "live host)" if spec.ledger is None
+            else " (its CI files are not yet run against a live host)")
+    return f"CI host: {spec.label} - {ci.how}{live}"
+
+
+#: Appended to each "has no .github/" reason (T729): a repository on another host is
+#: told how to name it.
+_OTHER_HOST_HINT = (f"if it runs another CI, name its host with {_CI_HOST_REMEDY} and "
+                    f"re-run")
 
 
 def find_uv() -> str | None:
@@ -4687,6 +5072,11 @@ RECORDED_WORKSPACE = "workspace"
 #: `claude`, the baseline, cannot be declined; a tool on both lines is refused. Not
 #: a layer (T711): a reader finds it in `--manifest`'s `options`, never in `layers`.
 RECORDED_DECLINED = "declined-tools"
+#: T729: the CI host named with `--ci-host` - one of `CI_HOST_CHOICES`, a JSON string -
+#: so the next run writes for the host a person declared (a self-managed server is never
+#: placed from its address). Written only when named; a host the run PLACED is placed
+#: again by the next run, from the same signals.
+RECORDED_CI_HOST = "ci-host"
 #: One line of the record. Read leniently in what a hand edit plausibly does - blank
 #: lines, comments, spaces around the name, the `=` and the value, a trailing comment,
 #: any order - and strictly in everything else; the next run writes the canonical form.
@@ -4744,6 +5134,22 @@ def _recorded_workspace(root: Path, value: str, where: str, n: int) -> str:
     return rel
 
 
+def _recorded_ci_host(value: str, where: str, n: int) -> str:
+    """The `ci-host` line's host (T729): a JSON string naming one of
+    `CI_HOST_CHOICES`. Anything else is refused by its line - a host read past would
+    write another host's CI files, or none, in silence."""
+    m = _STRING_VALUE.fullmatch(value)
+    try:
+        host = json.loads(m.group(1)) if m else None
+    except ValueError:
+        host = None
+    if host not in CI_HOST_CHOICES:
+        raise InstallOptionsError(f'{where}: ci-host takes one of '
+                                  f'{", ".join(CI_HOST_CHOICES)}, quoted - '
+                                  f'ci-host = "gitlab"', line=n)
+    return host
+
+
 def _recorded_tools(value: str, where: str, n: int,
                     key: str = RECORDED_TOOLS) -> list[str]:
     """The tools line's list (T708): a JSON array of known tool names, each once. Any
@@ -4792,7 +5198,7 @@ def parse_install_options(root: Path, text: str) -> tuple[dict, dict[str, int]]:
     options: dict = {}
     lines: dict[str, int] = {}
     known = sorted((*RECORDED_SWITCHES, RECORDED_WORKSPACE, RECORDED_TOOLS,
-                    RECORDED_STANDALONE, RECORDED_DECLINED))
+                    RECORDED_STANDALONE, RECORDED_DECLINED, RECORDED_CI_HOST))
     for n, line in enumerate(text.removeprefix(_BOM).splitlines(), 1):
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
@@ -4819,6 +5225,8 @@ def parse_install_options(root: Path, text: str) -> tuple[dict, dict[str, int]]:
                                           f"run rewrites it from the installer copy it "
                                           f"runs from", line=n)
             options[key] = True
+        elif key == RECORDED_CI_HOST:
+            options[key] = _recorded_ci_host(value, where, n)
         else:
             raise InstallOptionsError(f"{where} names {key!r}, which this installer does "
                                       f"not record (it records {', '.join(known)})",
@@ -4893,7 +5301,7 @@ def layer_paths(root: Path) -> dict[str, list[str]]:
             corpus_replay=on.get(FLAG_CORPUS_REPLAY[2:], False),
             snapshot_cadence=on.get(FLAG_SNAPSHOT_CADENCE[2:], False),
             installed_digests={}, paths_only=True)
-        return {op["rel"]: op.get("kind", "file") for op in ops}
+        return {op["rel"]: op.get("kind", "file") for op in ops if not op.get(NO_PATH)}
 
     base = plan()
     return {key: sorted(rel for rel, kind in plan(**{key: True}).items()
@@ -5004,7 +5412,8 @@ def install_options_for(root: Path, *, claude_extras: bool, corpus_replay: bool,
                         recorded_workspace: str | None = None,
                         tools: list[str] | None = None,
                         standalone: bool = False,
-                        declined: list[str] | None = None) -> tuple[dict, str]:
+                        declined: list[str] | None = None,
+                        ci_host: str | None = None) -> tuple[dict, str]:
     """(the record an install with these layers writes, a NOTE or ""). A workspace file
     outside the target is applied for this run and never changes the record (the owner's
     ruling F1): a recorded workspace line stays, and the NOTE says which. `tools` and
@@ -5021,6 +5430,8 @@ def install_options_for(root: Path, *, claude_extras: bool, corpus_replay: bool,
         options[RECORDED_DECLINED] = still
     if standalone:
         options[RECORDED_STANDALONE] = True
+    if ci_host is not None:
+        options[RECORDED_CI_HOST] = ci_host
     note = ""
     rel = workspace_record(root, workspace_path) if workspace_path is not None else None
     if workspace_path is not None and rel is None:
@@ -5054,7 +5465,8 @@ def plan_install_ops(root: Path, profile: dict, tools: list[str], skill_body: st
                      installed_digests: dict[str, str],
                      install_options: dict | None = None,
                      paths_only: bool = False,
-                     standalone: bool = False) -> tuple[list[dict], str | None]:
+                     standalone: bool = False,
+                     ci_report: dict | None = None) -> tuple[list[dict], str | None]:
     """(every write an install owes, why there is no ledger gate or None).
 
     The ONE computation of what an install owns (T704): `install` - a dry run
@@ -5069,7 +5481,11 @@ def plan_install_ops(root: Path, profile: dict, tools: list[str], skill_body: st
 
     `standalone` (T708): plan as an installer copy WITHOUT the harness generators plans -
     no config skill, no ledger gate - whatever clone this is. `expected_rels` passes the
-    record's `standalone`, so a reader expects what the recorded copy wrote."""
+    record's `standalone`, so a reader expects what the recorded copy wrote.
+
+    `ci_report` (T729): when given, the CI host decision is stored under its "ci" key,
+    for the run's report. The host named with `--ci-host` reaches the planner through
+    the record (`install_options`' `ci-host`), as it reaches the next run."""
     ops: list[dict] = []
     # Shared harness data (.sdlc/)
     ops.append(plan_op(root, ".sdlc/profile.yml", render_profile(profile, tools),
@@ -5130,29 +5546,34 @@ def plan_install_ops(root: Path, profile: dict, tools: list[str], skill_body: st
     # making one, and the gate appeared only when the same command was run again.
     github_planned = any(o["status"] == "create" and o["rel"].startswith(".github/")
                          for o in surfaces + extras)
+    # T729: which CI the three jobs below are written for - decided ONCE, so the check
+    # and the scheduled jobs never name two hosts.
+    ci = decide_ci_host(root, explicit=(install_options or {}).get(RECORDED_CI_HOST),
+                        github_planned=github_planned)
+    if ci_report is not None:
+        ci_report["ci"] = ci
     # The CI ledger gate (item 44): the check and the workflow that runs it are ONE
     # decision, because either alone is a lie - a check nothing runs, or a required job
     # whose script is absent.
     ledger_skipped = no_ledger_gate_reason(root, github_planned=github_planned,
                                            harness_side=not paths_only,
-                                           standalone=standalone)
+                                           standalone=standalone, ci=ci)
     if not ledger_skipped:
-        # Paths only (T706): the two rels, never the emitter's spawn, so a clone with
+        # Paths only (T706): the rels, never the emitter's spawn, so a clone with
         # no emitter plans what a full clone's install writes.
-        ops.extend([plan_op(root, rel, "") for rel in (LEDGER_CHECK_REL,
-                                                        LEDGER_WORKFLOW_REL)]
-                   if paths_only else ledger_gate_ops(root))
+        ops.extend([plan_op(root, rel, "") for rel in ledger_rels(ci.host)]
+                   if paths_only else ledger_gate_ops(root, ci_host=ci.host))
     # The nightly corpus replay (item 101), and ONLY when asked. A scheduled job
     # on a repository with no corpus goes red every night, and a recurring red is
     # how a real check gets switched off.
     if corpus_replay:
         ops.extend(replay_job_ops(root, workspace_path, github_planned=github_planned,
-                                  harness_side=not paths_only))
+                                  harness_side=not paths_only, ci=ci))
     # The weekly snapshot (item 58), and ONLY when asked - same reason.
     if snapshot_cadence:
         ops.extend(snapshot_job_ops(root, workspace_path,
                                     github_planned=github_planned,
-                                    harness_side=not paths_only))
+                                    harness_side=not paths_only, ci=ci))
     ops.extend(surfaces)
     ops.extend(extras)
     return ops, ledger_skipped
@@ -5169,7 +5590,8 @@ def install(root: Path, tools: list[str], force: bool, dry_run: bool,
             inferred: list[tuple[str, list[str]]] | None = None,
             unapplied_tools: list[str] | None = None,
             tools_source: str | None = None,
-            declined_tools: list[str] | None = None) -> int:
+            declined_tools: list[str] | None = None,
+            ci_host: str | None = None) -> int:
     """`reapplied`: the recorded layers `main` applied that the command line did not
     give (T705), named in a NOTE; `layer_notes`: one NOTE per layer NOT inferred for a
     target with no record because only some of its files are there; `inferred`: (switch, its
@@ -5182,7 +5604,8 @@ def install(root: Path, tools: list[str], force: bool, dry_run: bool,
     records the tool set (`run_tools`), named in a NOTE with the remedy.
     `declined_tools` (T710): the record's `declined-tools` line, carried into the record
     minus this run's tools; a tool this run installs from it is named in a NOTE (review
-    F6)."""
+    F6). `ci_host` (T729): the CI host named with `--ci-host` or recorded, written to the
+    record and planned with."""
     # T442: the pre-INIT prerequisite, FIRST - before any template is rendered or
     # any file is written, so a stopped INIT leaves nothing half-installed.
     project, stop = project_gate(root, workspace, dry_run)
@@ -5436,7 +5859,8 @@ def install(root: Path, tools: list[str], force: bool, dry_run: bool,
         root, claude_extras=claude_extras, corpus_replay=corpus_replay,
         snapshot_cadence=snapshot_cadence, workspace_path=workspace_path,
         recorded_workspace=recorded_workspace, tools=tools, standalone=standalone,
-        declined=declined_tools)
+        declined=declined_tools, ci_host=ci_host)
+    ci_report: dict = {}
     # A dry run plans them anyway and says when they land: it describes the whole
     # command, and hiding the graph surfaces would describe a smaller one.
     ops, ledger_skipped = plan_install_ops(
@@ -5445,7 +5869,7 @@ def install(root: Path, tools: list[str], force: bool, dry_run: bool,
         with_graph=graph_on and (dry_run or not defer_graph), extras_on=extras_on,
         corpus_replay=corpus_replay, snapshot_cadence=snapshot_cadence,
         installed_digests=installed_digests, install_options=install_options,
-        standalone=standalone)
+        standalone=standalone, ci_report=ci_report)
 
     # T517: every write this run owes is asked before the first is made. A write that
     # failed midway raised a traceback at exit 1 - the code kept for "nothing was
@@ -5530,6 +5954,9 @@ def install(root: Path, tools: list[str], force: bool, dry_run: bool,
         # swallows an OSError into *was not written* - the on-disk file it describes.
         # A failed write's verb is fixed too (T517): the file may or may not exist,
         # and either way what the adopter needs to know is that the write failed.
+        if op.get(NO_PATH):
+            print(f"\n  NOTE: no {op['label']} was written — {op['reason']}")
+            continue
         if op["cause"] == BLOCKED_UNREADABLE:
             verb = "could not be read"
         elif op["cause"] == BLOCKED_UNWRITABLE:
@@ -5666,13 +6093,15 @@ def install(root: Path, tools: list[str], force: bool, dry_run: bool,
         print(f"\n  NOTE: the skill teaches no harness commands - {no_commands}. Work "
               f"the phases by hand, or clone the harness and re-run its sdlc-init.py "
               f"here to get paths that resolve.")
+    # T729: the host the CI files are for, and how that was decided - said every run,
+    # since a host placed by a guess is the defect this line exists to expose.
+    ci = ci_report["ci"]
+    print(f"\n  {ci_host_line(ci)}")
     if ledger_skipped:
         print(f"\n  NOTE: no CI ledger gate - {ledger_skipped}. Approvals are still "
               f"hash-chained and locally verifiable; nothing enforces them at merge.")
     else:
-        print(f"\n  NOTE: the ledger gate is installed but not yet REQUIRED - GitHub "
-              f"only enforces a check a branch protection rule names. See the header of "
-              f"{LEDGER_WORKFLOW_REL}.")
+        print(f"\n  NOTE: {CI_HOSTS[ci.host].installed_note}")
 
     if dry_run:
         print(f"\n[dry-run] {changed} file(s) would change. Nothing written.")
@@ -5863,14 +6292,29 @@ def owned_ops(root: Path) -> tuple[dict[str, str], set[str]]:
         body, _ = render_skill_body(body)
     except ValueError:
         pass                # the paths do not depend on the body; install refuses it
+    # The recorded `--ci-host` places the host, as it does for the target's own run.
+    try:
+        loaded = load_install_options(root)
+    except InstallOptionsError:
+        loaded = None
+    recorded_host = (loaded[0] if loaded else {}).get(RECORDED_CI_HOST)
+    ci_report: dict = {}
     ops, _ = plan_install_ops(
         root, dict(_MANIFEST_PROFILE), list(ALL_TOOLS), body,
         meta.get("description", ""), force=True, workspace=None, workspace_path=None,
         with_graph=True, extras_on=True, corpus_replay=True, snapshot_cadence=True,
-        installed_digests={})
-    owned = {op["rel"]: op.get("kind", "file") for op in ops}
+        installed_digests={},
+        install_options=({RECORDED_CI_HOST: recorded_host} if recorded_host else None),
+        ci_report=ci_report)
+    owned = {op["rel"]: op.get("kind", "file") for op in ops if not op.get(NO_PATH)}
     preserve = {op["rel"] for op in ops if op.get("_preserve")}
-    for rel in (LEDGER_CHECK_REL, LEDGER_WORKFLOW_REL, PIPELINE_DIAGRAM_REL):
+    # The ledger check's paths without its generator (T704-R5): the placed host's
+    # (review M4); GitHub's where nothing placed or refused a host, as before T729; the
+    # check alone where a host was refused - no other host's path is named.
+    ci = ci_report["ci"]
+    rels = (ledger_rels(ci.host) if ci.host
+            else ledger_rels("github") if ci.reason is None else [LEDGER_CHECK_REL])
+    for rel in (*rels, PIPELINE_DIAGRAM_REL):
         owned.setdefault(rel, "file")
     for tool in ALL_TOOLS:
         for rel, _, kind in config_tool_files(tool, "", ""):
@@ -6149,7 +6593,7 @@ def recorded_layers(options: dict | None) -> list[str] | None:
 
 #: The flags `--manifest` refuses by name: each one shapes an install, and a manifest
 #: installs nothing - it plans with every tool and extra on, whatever is passed.
-_MANIFEST_REFUSES = ("--workspace", "--tools", "--force", "--single-component",
+_MANIFEST_REFUSES = ("--workspace", "--tools", "--ci-host", "--force", "--single-component",
                      "--claude-extras", "--estate", "--from-snapshot",
                      FLAG_SNAPSHOT_CADENCE, FLAG_CORPUS_REPLAY, "--no-graph",
                      "--dry-run", "--bundle", "--dump-templates")
@@ -6236,6 +6680,20 @@ def main(argv: list[str] | None = None) -> int:
                "a .github/ directory - until its next install. A "
                "record this installer cannot read is refused by name (exit 1).")
     ap.add_argument("--target", default=".", help="target repo root (default: current dir)")
+    ap.add_argument("--ci-host", choices=CI_HOST_CHOICES, default=None,
+                    help="the CI host to write the ledger check (and the scheduled jobs) "
+                         "for. Without it the host is placed from the origin remote's "
+                         "address (github.com, gitlab.com, bitbucket.org, dev.azure.com "
+                         "or *.visualstudio.com) and the CI files present (.github/"
+                         "workflows/, .gitlab-ci.yml or .gitlab/, bitbucket-pipelines.yml, "
+                         "azure-pipelines.yml or .azure-pipelines/); when they disagree, or "
+                         "the address is a self-managed server, no check is written and "
+                         "the run says why. A repository whose only signal is a .github/ "
+                         "directory is GitHub. bitbucket-dc (Bitbucket Data Center, no CI "
+                         "of its own) gets the check and the command a Jenkins or Bamboo "
+                         "job runs; none writes no CI file. Recorded in "
+                         f"{INSTALL_OPTIONS_REL} (ci-host = \"...\"), so the next run "
+                         "applies it; delete that line to place the host again")
     ap.add_argument("--workspace", metavar="TOML",
                     help="install for a multi-component workspace described by a filled-in "
                          "sdlc-workspace.toml (see sdlc_templates/workspace.example.toml). "
@@ -6320,7 +6778,8 @@ def main(argv: list[str] | None = None) -> int:
                          "install (`profile_changed`; null when the sidecar has no record "
                          "or profile.yml could not be read), every line "
                          ".sdlc/install-options records - the tools, the declined tools, "
-                         "the layers, the workspace and the standalone line (`options`; null when it is "
+                         "the layers, the workspace, the standalone line and the ci-host line "
+                         "(`options`; null when it is "
                          "missing or unreadable) - and, of those, the opt-in layers alone, "
                          "sorted (`layers`: the recorded switches; [] when none is "
                          "recorded, null exactly when `options` is). Writes "
@@ -6438,6 +6897,10 @@ def main(argv: list[str] | None = None) -> int:
     # with no --tools, which names a detected tool it leaves out (the owner's ruling Q1).
     tools, unapplied_tools, tools_source = run_tools(
         root, recorded, None if listed is not None else args.tools, listed)
+    # T729: a CI host named once is the repository's until its record line is removed.
+    ci_host = args.ci_host
+    if ci_host is None and (ci_host := recorded.get(RECORDED_CI_HOST)) is not None:
+        reapplied.append(f"--ci-host {ci_host}")
 
     try:
         return install(root, tools, force=args.force, dry_run=args.dry_run,
@@ -6451,7 +6914,8 @@ def main(argv: list[str] | None = None) -> int:
                        layer_notes=layer_notes, recorded_workspace=recorded_ws,
                        inferred=inferred, unapplied_tools=unapplied_tools,
                        tools_source=tools_source,
-                       declined_tools=recorded.get(RECORDED_DECLINED))
+                       declined_tools=recorded.get(RECORDED_DECLINED),
+                       ci_host=ci_host)
     except WorkspaceError as exc:
         sys.exit(f"error: {exc}")
 
