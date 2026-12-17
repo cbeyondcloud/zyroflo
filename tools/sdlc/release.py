@@ -27,6 +27,16 @@ defect in this project.**
 whether this remote and this branch may be pushed to, using `policy.push_target`
 — the same predicate the constitution is written in. A component whose role is
 `fork` is refused there, and this module does not second-guess it.
+
+**Hosts (T731).** GitHub is asked through `gh`, exactly as before. GitLab
+(gitlab.com and a self-managed server), Bitbucket Cloud, Bitbucket Data Center
+and Azure DevOps are asked through their REST APIs by `tools/sdlc/hosts.py`,
+with a token from one environment variable per host. Those four are
+**not yet run against a live host**. The host comes from the remote's address, or from
+`--host-kind` for a server an organisation runs; an address nobody can place is
+refused, never treated as GitHub. Each host's check words are translated into
+the same five verdicts, and no host's code can merge: it reads, and opens a
+pull request.
 """
 from __future__ import annotations
 
@@ -43,6 +53,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools import cli  # noqa: E402
+from tools.sdlc import hosts as githosts  # noqa: E402
 from tools.sdlc import policy as guardrails  # noqa: E402
 from tools.sdlc import stage as stages  # noqa: E402
 from tools.sdlc import state as ledger  # noqa: E402
@@ -381,11 +392,52 @@ def push(target: Path, run_id: str, branch: str, remote: str = "origin",
     return {"remote": remote, "branch": branch, "pushed": True}
 
 
+# ── which host: GitHub through gh, the others through their REST APIs ───────
+
+
+def _remote_url(target: Path, remote: str) -> str | None:
+    """The remote's address, or None when git cannot say - `repo_of` then
+    refuses it in its own words, as it did before there was more than one host."""
+    code, out, _err, note = cli.run_bounded(
+        ["git", "-C", str(target), "remote", "get-url", remote], timeout=120,
+        timed_out="git did not answer within {timeout}s")
+    if note or code != 0:
+        return None
+    return (out or "").strip() or None
+
+
+def rest_host(target: Path, remote: str = "origin", host: str = "",
+              api_url: str = "") -> "githosts.Host | None":
+    """The REST host this remote is on, or None for GitHub (asked through gh).
+
+    **An address nobody can place is refused, never read as GitHub.** Only a
+    remote git cannot read at all goes on to `repo_of`, which refuses it."""
+    try:
+        url = _remote_url(Path(target), remote)
+        if url is None and not host and not api_url:
+            return None
+        placed = githosts.place(url or "", host, api_url)
+        return None if placed.kind == "github" else githosts.connect(placed)
+    except githosts.HostError as exc:
+        raise ReleaseError(str(exc)) from None
+
+
+def _asked(call, *args):
+    """A REST host's call, its refusal said as this phase's own."""
+    try:
+        return call(*args)
+    except githosts.HostError as exc:
+        raise ReleaseError(str(exc)) from None
+
+
 # ── the pull request, and never its merge ───────────────────────────────────
 
 
-def find_pr(target: Path, branch: str, remote: str = "origin") -> dict | None:
+def find_pr(target: Path, branch: str, remote: str = "origin", *, host: str = "",
+            api_url: str = "") -> dict | None:
     """The open pull request for this branch, or None."""
+    if (found := rest_host(Path(target), remote, host, api_url)) is not None:
+        return _asked(found.find_pr, branch)
     code, out, err = _gh(["pr", "list", "--repo", repo_of(Path(target), remote),
                           "--head", branch, "--state", "open",
                           "--json", "number,url,headRefName"], Path(target))
@@ -399,9 +451,12 @@ def find_pr(target: Path, branch: str, remote: str = "origin") -> dict | None:
 
 
 def open_pr(target: Path, branch: str, title: str, body: str,
-            base: str = "", remote: str = "origin") -> dict:
+            base: str = "", remote: str = "origin", *, host: str = "",
+            api_url: str = "") -> dict:
     """Open the pull request. **This is the last outward-facing act of P8** —
     the merge belongs to a human and is not reachable from this module."""
+    if (found := rest_host(Path(target), remote, host, api_url)) is not None:
+        return _asked(found.open_pr, branch, title, body, base)
     args = ["pr", "create", "--repo", repo_of(Path(target), remote),
             "--head", branch, "--title", title, "--body", body]
     if base:
@@ -417,14 +472,20 @@ def open_pr(target: Path, branch: str, title: str, body: str,
 
 
 def check_rows(target: Path, pr: int | str,
-               remote: str = "origin") -> list[dict]:
+               remote: str = "origin", *, host: str = "",
+               api_url: str = "") -> list[dict]:
     """Every check on this pull request.
 
     `gh pr checks` first; **the REST fallback is not decoration** — the
     subcommand's JSON fields have moved between releases, and a phase that
     could only read one shape would report `none` on a repository whose CI is
     running perfectly.
+
+    On another host the rows come from its REST API, already in the words
+    `verdict` reads (`hosts.py`).
     """
+    if (found := rest_host(Path(target), remote, host, api_url)) is not None:
+        return _asked(found.checks, pr)
     code, out, err = _gh(["pr", "checks", str(pr), "--repo",
                           repo_of(Path(target), remote), "--json",
                           "name,state,bucket,link"], Path(target))
@@ -535,7 +596,8 @@ def verdict(rows: list[dict]) -> dict:
 
 
 def logs_for(target: Path, pr: int | str, names: list[str],
-             remote: str = "origin") -> dict[str, str]:
+             remote: str = "origin", *, host: str = "",
+             api_url: str = "") -> dict[str, str]:
     """The failing jobs' output, because *"CI is red"* is not actionable and a
     log is. This is what P4 is handed when the phase routes back.
 
@@ -548,6 +610,13 @@ def logs_for(target: Path, pr: int | str, names: list[str],
     change that was fixing that class.
     """
     out: dict[str, str] = {}
+    if (found := rest_host(Path(target), remote, host, api_url)) is not None:
+        # A host that documents no log REFUSES here rather than handing P4 a
+        # string that is not the log - this function's own lesson.
+        for row in _asked(found.checks, pr):
+            if str(row.get("name")) in names:
+                out[str(row.get("name"))] = _asked(found.log, row).strip()[:20000]
+        return out
     for row in check_rows(Path(target), pr, remote):
         if str(row.get("name")) not in names:
             continue
@@ -1011,12 +1080,28 @@ def cut_problems(target: Path, run_id: str) -> list[str]:
 
 
 def _main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(
+        description=__doc__.splitlines()[0],
+        epilog=("Hosts: GitHub through gh. GitLab, Bitbucket Cloud, Bitbucket Data "
+                "Center and Azure DevOps through their REST APIs - "
+                f"{githosts.UNTRIED}. The host comes from the remote's address; a "
+                "server an organisation runs needs --host-kind. Tokens: "
+                + ", ".join(f"{githosts.LABELS[k]} {v}"
+                            for k, v in githosts.TOKEN_VARIABLES.items())
+                + ". Nothing here merges."))
     ap.add_argument("--target", default=".", metavar="DIR")
     ap.add_argument("--run", metavar="ID")
     ap.add_argument("--branch", metavar="NAME")
     ap.add_argument("--remote", metavar="NAME", default="origin")
     ap.add_argument("--pr", metavar="NUMBER")
+    ap.add_argument("--host-kind", default="", metavar="KIND",
+                    choices=["", *githosts.KINDS],
+                    help="the host a remote names when its address does not say: "
+                         + ", ".join(githosts.KINDS[1:]) + " (an address that "
+                         "cannot be placed is refused, never taken for GitHub)")
+    ap.add_argument("--api-url", default="", metavar="URL",
+                    help="the host's REST API root when it is not the usual one "
+                         "(a self-managed GitLab under a sub-path, say); https only")
     ap.add_argument("--checks", action="store_true",
                     help="read what CI says about the pull request")
     ap.add_argument("--logs", action="store_true",
@@ -1061,12 +1146,21 @@ def _main(argv: list[str] | None = None) -> int:
         if not args.pr:
             print("refused: --checks needs --pr", file=sys.stderr)
             return 2
+        where = {"host": args.host_kind, "api_url": args.api_url}
+        on = rest_host(target, args.remote, **where)
+        if args.logs and on is not None and githosts.no_logs(on.placed.kind):
+            # Refused BEFORE anything is asked, so a person is not handed a verdict
+            # with a hole where the log was promised.
+            print(f"refused: --logs: {githosts.no_logs(on.placed.kind)}. Run --checks "
+                  f"without --logs", file=sys.stderr)
+            return 2
         # T506: `--remote` reaches both. Dropped, they asked `origin`, which on a
         # fork is another repository's pull request under the same number.
-        rows = check_rows(target, args.pr, args.remote)
+        rows = check_rows(target, args.pr, args.remote, **where)
         found = verdict(rows)
         if args.logs and found["failed"]:
-            found["logs"] = logs_for(target, args.pr, found["failed"], args.remote)
+            found["logs"] = logs_for(target, args.pr, found["failed"], args.remote,
+                                     **where)
         if args.out:
             where = Path(args.out)
             where.mkdir(parents=True, exist_ok=True)
@@ -1078,7 +1172,8 @@ def _main(argv: list[str] | None = None) -> int:
         if args.json:
             print(json.dumps(found, indent=2, sort_keys=True))
         else:
-            print(f"CI: {found['state']} - {found['why']}")
+            said = (f" ({on.label}: {githosts.UNTRIED})" if on is not None else "")
+            print(f"CI: {found['state']} - {found['why']}{said}")
             for name, text in (found.get("logs") or {}).items():
                 print(f"--- {name} ---\n{text}")
         return 0 if found["state"] == GREEN else 1
