@@ -2590,6 +2590,9 @@ BLOCKED_UNWRITABLE = "could not write"
 BLOCKED_NO_CHECK_GENERATOR = "check generator could not run"
 BLOCKED_NO_SNAPSHOT_JOB = "no weekly snapshot to write"
 BLOCKED_NO_REPLAY_JOB = "no nightly replay to write"
+#: A host's single CI file the repository already has and the installer did not write
+#: (T730: `bitbucket-pipelines.yml`): never overwritten; the reason says what to add.
+BLOCKED_TEAM_FILE = "the repository's own CI file"
 
 
 def plan_op(root: Path, rel: str, new_content: str, *, kind: str = "file",
@@ -3604,7 +3607,8 @@ def _hosts_with(field: str) -> str:
 
 
 def ledger_gate_ops(root: Path, harness: Path | None = None,
-                    ci_host: str = "github") -> list[dict]:
+                    ci_host: str = "github",
+                    installed_digests: dict[str, str] | None = None) -> list[dict]:
     """The files that make a tampered ledger unmergeable: the self-contained check,
     and the CI file(s) of `ci_host` that run it on every pull request (T729: none for a
     host with no CI of its own).
@@ -3635,9 +3639,49 @@ def ledger_gate_ops(root: Path, harness: Path | None = None,
             return blocked(f"{emitter.name} --emit-check exited {proc.returncode}"
                            + (f": {detail[-1]}" if detail else ""))
         body = out.read_text(encoding="utf-8")
+    spec = CI_HOSTS[ci_host]
     return [plan_op(root, LEDGER_CHECK_REL, body),
-            *(plan_op(root, rel, ci_template(name))
-              for rel, name in CI_HOSTS[ci_host].ledger or ())]
+            *(team_file_op(root, rel, ci_template(name),
+                           (installed_digests or {}).get(rel))
+              if rel in spec.team_files else plan_op(root, rel, ci_template(name))
+              for rel, name in spec.ledger or ())]
+
+
+def team_file_op(root: Path, rel: str, content: str,
+                 installed_digest: str | None) -> dict:
+    """A host's single CI file (T730): written where the repository has none, kept in
+    step where it is still what this installer last wrote (its recorded digest), and
+    otherwise the repository's own - never overwritten, refused with the part of the
+    template to add. Preserve-capable, so the digest of what was written is recorded."""
+    path = root / rel
+    try:
+        existing = _read(path)
+    except FileUnreadableError:
+        return plan_op(root, rel, content, preserve_capable=True)   # its could-not-look op
+    if (existing is None or _norm(existing) == _norm(content)
+            or (installed_digest is not None
+                and _content_digest(existing) == installed_digest)):
+        return plan_op(root, rel, content, preserve_capable=True)
+    body = "\n".join(line for line in content.splitlines()
+                     if line.strip() and not line.lstrip().startswith("#"))
+    return {"rel": rel, "status": "blocked", "path": path, "content": None,
+            "cause": BLOCKED_TEAM_FILE, "_preserve": True, "kind": "file",
+            "reason": (f"{rel} is the repository's own, and the installer does not "
+                       f"overwrite it. Merge this into it - and, where its "
+                       f"`pull-requests:` has patterns of its own, add the step to each, "
+                       f"since only the first that matches runs:\n\n"
+                       + "\n".join("      " + line for line in body.splitlines()))}
+
+
+def _written_by_installer(path: Path, installed_digest: str | None) -> bool:
+    """Whether a host's single CI file is still what this installer last wrote there."""
+    if installed_digest is None:
+        return False
+    try:
+        existing = _read(path)
+    except FileUnreadableError:
+        return False
+    return existing is not None and _content_digest(existing) == installed_digest
 
 
 def ledger_rels(ci_host: str) -> list[str]:
@@ -4028,10 +4072,20 @@ class CiHost(NamedTuple):
     #: the nightly corpus replay's and the weekly snapshot's (path, template), or None
     replay: tuple[str, str] | None
     snapshot: tuple[str, str] | None
-    #: the NOTE when the check is installed: what makes it REQUIRED
+    #: the NOTE when the check is installed: what makes it REQUIRED. `{includes}` is
+    #: filled with `include_line` for each of the host's written `.yml` files
     installed_note: str
     #: False for a host whose templates have never run on a live host
     run_live: bool
+    #: the line that wires one written CI file into the team's own (`{rel}`), or None
+    include_line: str | None = None
+    #: the host's single CI file, the repository's own when it has one: written only
+    #: where it is absent (or is what this installer last wrote), else refused with the
+    #: part to add
+    team_files: tuple[str, ...] = ()
+    #: the NOTE in place of `installed_note` when a `team_files` file is the
+    #: repository's own and was not written: nothing runs the check yet (review I1)
+    team_file_note: str = ""
 
 
 #: The command a CI job runs, for a host the installer writes no CI file for. The base
@@ -4043,7 +4097,16 @@ LEDGER_CHECK_COMMAND = ("python .sdlc/ledger_check.py --ledger --target . "
 #: Every template a CI host's row names. Iterated by `ci_template` - the one call site
 #: the bundler (`_loaded_template_names`) reads - so a row's template is never left out
 #: of a bundle.
-CI_TEMPLATE_FILES = ["ledger-check.yml", "corpus-replay.yml", "snapshot-publish.yml"]
+CI_TEMPLATE_FILES = ["ledger-check.yml", "corpus-replay.yml", "snapshot-publish.yml",
+                     "gitlab/sdlc-ledger.yml", "gitlab/sdlc-ledger.sh",
+                     "gitlab/sdlc-corpus-replay.yml", "gitlab/sdlc-graph-snapshot.yml",
+                     "bitbucket/bitbucket-pipelines.yml", "bitbucket/sdlc-ledger.sh",
+                     "azure/sdlc-ledger.yml", "azure/sdlc-ledger.sh",
+                     "ci-scripts.gitattributes"]
+
+#: Beside each host's ledger script (review S1): its `.sh` checked out LF everywhere,
+#: since a Linux runner's `sh` reads a CR as part of a word.
+_LF_SCRIPTS = "ci-scripts.gitattributes"
 
 CI_HOSTS: dict[str, CiHost] = {
     "github": CiHost(
@@ -4055,12 +4118,49 @@ CI_HOSTS: dict[str, CiHost] = {
                         f"enforces a check a branch protection rule names. See the header "
                         f"of {LEDGER_WORKFLOW_REL}."),
         run_live=True),
+    # T730: GitLab's files live under `.gitlab/ci/`, and the team's own `.gitlab-ci.yml`
+    # is never edited - the run prints the `include:` lines to add.
     "gitlab": CiHost(
-        "GitLab", (".gitlab-ci.yml", ".gitlab"), ledger=(), replay=None, snapshot=None,
-        installed_note="", run_live=False),
+        "GitLab", (".gitlab-ci.yml", ".gitlab"),
+        ledger=((".gitlab/ci/sdlc-ledger.yml", "gitlab/sdlc-ledger.yml"),
+                (".gitlab/ci/sdlc-ledger.sh", "gitlab/sdlc-ledger.sh"),
+                (".gitlab/ci/.gitattributes", _LF_SCRIPTS)),
+        replay=(".gitlab/ci/sdlc-corpus-replay.yml", "gitlab/sdlc-corpus-replay.yml"),
+        snapshot=(".gitlab/ci/sdlc-graph-snapshot.yml", "gitlab/sdlc-graph-snapshot.yml"),
+        installed_note=("the ledger gate's GitLab job is installed and runs only once "
+                        ".gitlab-ci.yml includes it - this installer never edits that "
+                        "file. Add to its `include:` (or as one, if it has none):\n\n"
+                        "      include:\n{includes}\n\n"
+                        "    and give .gitlab-ci.yml ITSELF a rule for merge requests "
+                        "(GitLab does not count one in an included file) - the header of "
+                        ".gitlab/ci/sdlc-ledger.yml has it. Then make it REQUIRED: "
+                        "Settings > Merge requests > \"Pipelines must succeed\". A "
+                        "scheduled job runs from a schedule a person makes (Build > "
+                        "Pipeline schedules); its file's header says how."),
+        run_live=False, include_line="        - local: /{rel}"),
+    # T730: Bitbucket reads one file; the step runs a script under `.bitbucket/`.
     "bitbucket": CiHost(
-        "Bitbucket Cloud", ("bitbucket-pipelines.yml",), ledger=(), replay=None,
-        snapshot=None, installed_note="", run_live=False),
+        "Bitbucket Cloud", ("bitbucket-pipelines.yml",),
+        ledger=((".bitbucket/sdlc-ledger.sh", "bitbucket/sdlc-ledger.sh"),
+                (".bitbucket/.gitattributes", _LF_SCRIPTS),
+                ("bitbucket-pipelines.yml", "bitbucket/bitbucket-pipelines.yml")),
+        replay=None, snapshot=None,
+        installed_note=("the ledger gate's Bitbucket step is installed but not yet "
+                        "REQUIRED - turn Pipelines on (Repository settings > Pipelines > "
+                        "Settings), then Repository settings > Merge checks: \"Minimum "
+                        "number of successful builds\" with \"Prevent a merge with "
+                        "unresolved merge checks\" (Premium; on Free and Standard a failed "
+                        "check only warns). See the header of the step's "
+                        "bitbucket-pipelines.yml."),
+        run_live=False, team_files=("bitbucket-pipelines.yml",),
+        team_file_note=("the ledger check is installed and nothing runs it yet - "
+                        "bitbucket-pipelines.yml is your own, so the step was not added "
+                        "to it. Merge the step printed above into it (into each of its "
+                        "`pull-requests:` patterns), then make it REQUIRED: turn Pipelines "
+                        "on (Repository settings > Pipelines > Settings), then Repository "
+                        "settings > Merge checks: \"Minimum number of successful builds\" "
+                        "with \"Prevent a merge with unresolved merge checks\" (Premium; "
+                        "on Free and Standard a failed check only warns).")),
     "bitbucket-dc": CiHost(
         "Bitbucket Data Center", (), ledger=None, replay=None, snapshot=None,
         installed_note=(f"the ledger check is installed and nothing runs it yet - "
@@ -4070,9 +4170,23 @@ CI_HOSTS: dict[str, CiHost] = {
                         f"(a shallow clone has no base to compare against), and make that "
                         f"job's result a required merge check on the target branch."),
         run_live=False),
+    # T730: Azure's files live under `.azure-pipelines/`; a pull request's build runs
+    # only through a Build validation policy a person adds.
     "azure": CiHost(
-        "Azure DevOps", ("azure-pipelines.yml", ".azure-pipelines"), ledger=(),
-        replay=None, snapshot=None, installed_note="", run_live=False),
+        "Azure DevOps", ("azure-pipelines.yml", ".azure-pipelines"),
+        ledger=((".azure-pipelines/sdlc-ledger.yml", "azure/sdlc-ledger.yml"),
+                (".azure-pipelines/sdlc-ledger.sh", "azure/sdlc-ledger.sh"),
+                (".azure-pipelines/.gitattributes", _LF_SCRIPTS)),
+        replay=None, snapshot=None,
+        installed_note=("the ledger gate's Azure pipeline is installed and runs only "
+                        "through a branch policy: make a pipeline from "
+                        ".azure-pipelines/sdlc-ledger.yml (Pipelines > New pipeline > "
+                        "Azure Repos Git > Existing Azure Pipelines YAML file), then add "
+                        "Build validation for it on your default branch, Automatic and "
+                        "Required, display name \"approval ledger\" (Project settings > "
+                        "Repositories > Policies; that needs \"Edit policies\"). The "
+                        "Azure CLI command is in that file's header."),
+        run_live=False),
 }
 #: `--ci-host`'s values: a host, or `none` for a repository whose checks the harness
 #: writes no CI file for.
@@ -4285,6 +4399,27 @@ def decide_ci_host(root: Path, *, explicit: str | None = None,
                             "file does", None)
 
 
+def ci_installed_note(host: str, ops: list[dict]) -> str:
+    """The host row's NOTE for an installed check, its `{includes}` filled with one
+    `include_line` per `.yml` file of the host this run plans (blocked ones left out)."""
+    spec = CI_HOSTS[host]
+    if any(op["rel"] in spec.team_files and op.get("cause") == BLOCKED_TEAM_FILE
+           for op in ops):
+        return spec.team_file_note        # review I1: its own file, so nothing runs it
+    if spec.include_line is None:
+        return spec.installed_note
+    mine = [rel for rel, _ in (*(spec.ledger or ()), *(j for j in (spec.replay,
+                                                                   spec.snapshot) if j))
+            if rel.endswith(".yml")]
+    planned = [op["rel"] for op in ops
+               if op["rel"] in mine and op["status"] != "blocked"]
+    # Review M7: a job whose write failed is still the file to include once written;
+    # never an empty `include:`.
+    planned = planned or [rel for rel, _ in (spec.ledger or ()) if rel.endswith(".yml")]
+    return spec.installed_note.format(
+        includes="\n".join(spec.include_line.format(rel=rel) for rel in planned))
+
+
 def _installed_gate_hint(root: Path, hosts: list[str]) -> str:
     """For a decision that places no host (review M6): the ledger CI files of `hosts`
     already in the tree - an earlier install's, which this run no longer refreshes -
@@ -4292,7 +4427,8 @@ def _installed_gate_hint(root: Path, hosts: list[str]) -> str:
     kept = [f"{rel} is already installed here: keep it with --ci-host {name}"
             for name in hosts
             for rel, _ in (CI_HOSTS[name].ledger or ())
-            if os.path.lexists(root / rel)]
+            if rel not in CI_HOSTS[name].team_files and not rel.endswith(".gitattributes")
+            and os.path.lexists(root / rel)]
     return f". {'; '.join(kept)}" if kept else ""
 
 
@@ -5562,7 +5698,8 @@ def plan_install_ops(root: Path, profile: dict, tools: list[str], skill_body: st
         # Paths only (T706): the rels, never the emitter's spawn, so a clone with
         # no emitter plans what a full clone's install writes.
         ops.extend([plan_op(root, rel, "") for rel in ledger_rels(ci.host)]
-                   if paths_only else ledger_gate_ops(root, ci_host=ci.host))
+                   if paths_only else ledger_gate_ops(root, ci_host=ci.host,
+                                                      installed_digests=installed_digests))
     # The nightly corpus replay (item 101), and ONLY when asked. A scheduled job
     # on a repository with no corpus goes red every night, and a recurring red is
     # how a real check gets switched off.
@@ -6101,7 +6238,7 @@ def install(root: Path, tools: list[str], force: bool, dry_run: bool,
         print(f"\n  NOTE: no CI ledger gate - {ledger_skipped}. Approvals are still "
               f"hash-chained and locally verifiable; nothing enforces them at merge.")
     else:
-        print(f"\n  NOTE: {CI_HOSTS[ci.host].installed_note}")
+        print(f"\n  NOTE: {ci_installed_note(ci.host, ops)}")
 
     if dry_run:
         print(f"\n[dry-run] {changed} file(s) would change. Nothing written.")
@@ -6306,8 +6443,15 @@ def owned_ops(root: Path) -> tuple[dict[str, str], set[str]]:
         installed_digests={},
         install_options=({RECORDED_CI_HOST: recorded_host} if recorded_host else None),
         ci_report=ci_report)
-    owned = {op["rel"]: op.get("kind", "file") for op in ops if not op.get(NO_PATH)}
-    preserve = {op["rel"] for op in ops if op.get("_preserve")}
+    # Review M5: a host's single CI file that is the repository's own is not this
+    # installer's, so its digest is never published as one. Planned with no recorded
+    # digests, so a file the installer wrote from an older template is asked again here.
+    recorded = _read_installed_digests(root)
+    theirs = {op["rel"] for op in ops if op.get("cause") == BLOCKED_TEAM_FILE
+              and not _written_by_installer(op["path"], recorded.get(op["rel"]))}
+    owned = {op["rel"]: op.get("kind", "file") for op in ops
+             if not op.get(NO_PATH) and op["rel"] not in theirs}
+    preserve = {op["rel"] for op in ops if op.get("_preserve")} - theirs
     # The ledger check's paths without its generator (T704-R5): the placed host's
     # (review M4); GitHub's where nothing placed or refused a host, as before T729; the
     # check alone where a host was refused - no other host's path is named.
@@ -6315,7 +6459,8 @@ def owned_ops(root: Path) -> tuple[dict[str, str], set[str]]:
     rels = (ledger_rels(ci.host) if ci.host
             else ledger_rels("github") if ci.reason is None else [LEDGER_CHECK_REL])
     for rel in (*rels, PIPELINE_DIAGRAM_REL):
-        owned.setdefault(rel, "file")
+        if rel not in theirs:
+            owned.setdefault(rel, "file")
     for tool in ALL_TOOLS:
         for rel, _, kind in config_tool_files(tool, "", ""):
             owned.setdefault(rel, kind)

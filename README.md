@@ -282,7 +282,7 @@ sdlc-project.toml                 # what this repo IS - you fill it once, before
 .sdlc/runs/<run-id>/              # one folder per run: state.json + the hash-chained approvals.jsonl and events.jsonl
 .sdlc/metrics/                    # written on demand by metrics.py; audit.db and export/ are derived and gitignored
 .sdlc/ledger_check.py             # the approval-ledger and audit-trail gate, as one dependency-free file
-.github/workflows/sdlc-ledger.yml # runs it on every PR  (GitHub; the CI file is the repository's CI host's, see below)
+.github/workflows/sdlc-ledger.yml # runs it on every PR  (GitHub; GitLab, Bitbucket and Azure get their own, see below)
 ```
 
 ## The approval ledger, and why CI checks it
@@ -296,6 +296,18 @@ python .sdlc/ledger_check.py --ledger --target . --base origin/main
 That file is generated, self-contained, and standard-library only: no harness clone, no packages, no network. Installing the workflow does not *enforce* it — GitHub only requires a check a branch protection rule names, and that grant is the repository owner's to make.
 
 **Which CI runs it.** The installer writes the CI file for the repository's CI host, and every run says which host it placed and how (`CI host: ...`). It places the host from the `origin` remote's address (github.com, gitlab.com, bitbucket.org, dev.azure.com or `*.visualstudio.com`) and the CI files the repository has (`.github/workflows/`, `.gitlab-ci.yml` or `.gitlab/`, `bitbucket-pipelines.yml`, `azure-pipelines.yml` or `.azure-pipelines/`); `--ci-host github|gitlab|bitbucket|bitbucket-dc|azure|none` names it instead, and is recorded. When the address and the files disagree, or the address is a server the installer does not know by name (a self-managed GitLab, Bitbucket Data Center or Azure DevOps Server), no CI file is written and the run says why: name the host with `--ci-host`. A repository whose only signal is a `.github/` directory is GitHub, as before; a github.com address alone does not create `.github/`. Bitbucket Data Center has no CI of its own: it gets `.sdlc/ledger_check.py` and the command a Jenkins or Bamboo job runs, and no CI file.
+
+The check runs under the same job and status name, `approval ledger`, on every host. The GitLab, Bitbucket and Azure files are written from each vendor's documentation (the facts are in `tools/tests/fixtures/ci-hosts/shapes.md`) and are **not yet run against a live host**; their image is pinned by digest, the GitLab and Azure jobs stop after 10 minutes (GitHub's after 5), and each host's script is kept LF by a `.gitattributes` beside it, so it runs under a Linux runner's `sh` whatever `core.autocrlf` says. The scripts fetch the target branch with the credential the job's own clone left: GitLab and Bitbucket do not document that, so where it fails the check is red, never green.
+
+| Host | Files | What a person still does |
+|---|---|---|
+| GitHub | `.github/workflows/sdlc-ledger.yml` (+ `sdlc-corpus-replay.yml`, `sdlc-graph-snapshot.yml`) | require the check in a branch protection rule |
+| GitLab | `.gitlab/ci/sdlc-ledger.yml`, `.sh` and a `.gitattributes` keeping the script LF (+ `sdlc-corpus-replay.yml`, `sdlc-graph-snapshot.yml`) | add the printed `include:` lines and a merge request rule to your own `.gitlab-ci.yml` (never edited by the installer), turn on "Pipelines must succeed"; a scheduled job needs a pipeline schedule and a `SDLC_PUSH_TOKEN` |
+| Bitbucket Cloud | `bitbucket-pipelines.yml` (only where the repository has none; otherwise the step to add is printed, and the run says nothing runs the check until it is merged in), `.bitbucket/sdlc-ledger.sh` and its `.gitattributes` | turn Pipelines on; require builds in Merge checks (Premium) |
+| Azure DevOps | `.azure-pipelines/sdlc-ledger.yml`, `.sh` and its `.gitattributes` | make a pipeline from the file, add it as a Required Build validation policy (the command is printed) |
+| Bitbucket Data Center | none | run the printed command from Jenkins or Bamboo |
+
+The nightly replay and the weekly snapshot ship for GitHub and GitLab only.
 
 **Turning on separation of duties.** Add one line to `.sdlc/policy.yml` and commit it:
 
@@ -355,7 +367,7 @@ The per-event schema is [`sdlc_templates/schemas/events.schema.json`](sdlc_templ
 | `--tools auto\|all\|<list>` | Which tools to wire (default: the tools `.sdlc/install-options` records; a first install detects them, as `auto` does; Claude always included) |
 | `--force` | Overwrite a hand-edited `.sdlc/profile.yml` |
 | `--claude-extras` | Also install the Claude Code power layer (subagents + hooks + permission allowlist). Recorded |
-| `--snapshot-cadence` | Also write a weekly graph-snapshot workflow (needs a workspace file inside the checkout and a GitHub `origin`). Recorded |
+| `--snapshot-cadence` | Also write a weekly graph-snapshot workflow (needs a workspace file inside the checkout, a harness clone with a GitHub `origin`, and a GitHub or GitLab CI host). Recorded |
 | `--corpus-replay` | Also write a nightly corpus-replay workflow (same needs). Recorded |
 | `--no-graph` | Scaffold only — skip the chained graph build |
 | `--bundle OUT` | Emit a single self-contained script (templates base64-embedded) |

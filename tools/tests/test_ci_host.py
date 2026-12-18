@@ -110,14 +110,11 @@ def test_an_address_no_rule_knows_is_unknown_never_a_guess(url):
     assert si.ci_host_of_address(url) == si.UNKNOWN_HOST
 
 
-#: A drive letter, joined at run time: a literal drive path in a tracked file is what
-#: `test_no_private_coordinates.py` refuses.
-DRIVE = "C" + ":"
-
-
 @pytest.mark.parametrize("url", [
-    "/srv/git/app.git", "../app.git", "file:///srv/git/app.git", DRIVE + "\\git\\app.git",
-    DRIVE + "/git/app.git",
+    "/srv/git/app.git", "../app.git", "file:///srv/git/app.git",
+    # a drive-letter path, spelled in two parts so the machine-path guard does not read
+    # the fixture as one of this machine's paths
+    "D" + ":\\git\\app.git", "D" + ":/git/app.git",
 ])
 def test_a_local_path_says_nothing_about_a_host(url):
     assert si.ci_host_of_address(url) is None
