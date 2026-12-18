@@ -101,12 +101,14 @@ flowchart LR
 | **P5 · test** | **no NEW failures** against the baseline; changed-file coverage, loud when unmeasurable | — | ✓ |
 | **P6 · review** 🔒 | deterministic pre-pass, then review until no `block_on` severity is open (default `[critical, high]`); the rubric score is reported, never the gate | — | ✓ |
 | **P7 · triage** | open findings become top-priority tracker rows; loop back until none are pending | **G4 — merge** | ✓ |
-| **P8 · release** | push, PR, **watch the real CI**; version, changelog, tag — the merge click stays human | — | |
+| **P8 · release** | push, PR, **watch the real CI** (GitHub, GitLab, Bitbucket, Azure DevOps); version, changelog, tag — the merge click stays human | — | |
 | **P9 · deploy** | only when a `deploy_command` is set; a cost-incurring deploy needs a fresh yes every time | **G5** | |
 | **P10 · verify** | only when `probes` are set; a failing probe *proposes* a rollback and opens a defect | — | |
 | **P11 · closeout** | every EARS criterion verified explicitly, docs, retrospective | — | ✓ |
 
 🔒 = locked: a profile cannot remove it. The normative spec — what each step owes, the capability rules, the gate regimes — is [`sdlc/LIFECYCLE.md`](sdlc/LIFECYCLE.md).
+
+**P8 on each git host (T731).** `tools/sdlc/release.py` finds or opens the pull request and reads its checks. GitHub is asked through `gh`, as before. GitLab (gitlab.com and a self-managed server), Bitbucket Cloud, Bitbucket Data Center and Azure DevOps are asked through their REST APIs with Python's standard library, so there is nothing more to install; **those four are not yet run against a live host** (they were written from each vendor's documentation, copied into `tools/tests/fixtures/hosts/shapes-2026-12-17.md`). The host comes from the remote's address; a server an organisation runs needs `--host-kind gitlab|bitbucket-dc|azure`, and `--api-url` when its API is not at the usual address. An address nobody can place is refused, never taken for GitHub. The token comes from an environment variable, Zyroflo Agents' names: `AGENTIC_GITLAB_TOKEN`, `AGENTIC_BITBUCKET_TOKEN`, `AGENTIC_BITBUCKET_DC_TOKEN`, `AGENTIC_AZURE_DEVOPS_TOKEN` (an Azure DevOps personal access token scoped to the organisation). It is sent only in a request header and only over https, and a redirect is refused rather than followed. Every host's check states become the same five verdicts, and only green passes: skipped, stopped, unknown and any undocumented state never do, and no checks at all is `none`. Bitbucket Data Center has no CI of its own, so its build statuses are read, and one that does not name the repository never counts as a pass. `--logs` reads a failing job's log on GitHub and GitLab only; Bitbucket and Azure DevOps document no log behind a status, so `--logs` is refused there before anything is asked. No host's code can merge, complete or approve: it reads, and opens a pull request.
 
 ### The gates
 

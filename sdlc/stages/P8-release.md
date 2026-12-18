@@ -113,6 +113,14 @@ stranger's repository quietly gaining a `.venv`.
    is what `stage.verify` reads. A verdict that was only printed is a verdict
    nobody can check afterwards.
 
+   **On a host other than GitHub** the same command reads the host's REST API
+   (GitLab, Bitbucket Cloud, Bitbucket Data Center, Azure DevOps: not yet run
+   against a live host, and `80-ci.json` says so) with the token from the
+   variable the command's own help names. A server an organisation runs is not
+   placed from its address: add `--host-kind gitlab|bitbucket-dc|azure`, and
+   `--api-url <its API root>` when that is not the usual address. An address
+   the command cannot place is refused (exit 3), never treated as GitHub.
+
    **Four of the five answers are not green, and none of them leaves the
    phase:**
 
