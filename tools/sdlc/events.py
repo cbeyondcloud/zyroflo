@@ -101,8 +101,9 @@ FIELD_TYPES = {
 
 #: The environment variable a driving tool names itself in.
 TOOL_ENV = "SDLC_TOOL"
-#: A tool's id: lowercase letters, digits, `.`, `_`, `-`; at most 64.
-TOOL_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+#: A tool's id: lowercase letters, digits, `.`, `_`, `-`, starting and ending
+#: with a letter or digit; at most 64.
+TOOL_NAME = re.compile(r"[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?")
 
 
 def tool_problem(value: object) -> str | None:
@@ -110,7 +111,8 @@ def tool_problem(value: object) -> str | None:
     if isinstance(value, str) and TOOL_NAME.fullmatch(value):
         return None
     return (f"{value!r} is not a tool id - lowercase letters, digits, '.', '_' and "
-            f"'-', starting with a letter or digit, at most 64 (e.g. claude-code)")
+            f"'-', starting and ending with a letter or digit, at most 64 (e.g. "
+            f"claude-code)")
 
 
 def driving_tool(env: dict | None = None) -> str | None:

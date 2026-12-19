@@ -118,6 +118,70 @@ def test_a_malformed_environment_tool_refuses_the_advance_before_it_moves(
     assert E.events_path(repo, rid).read_bytes() == before, "nothing written"
 
 
+def test_a_malformed_environment_tool_refuses_the_drivers_step_before_it_spawns(tmp_path):
+    """Review I1: `advance`'s EventError escaped the driver AFTER the runner ran,
+    so the step's `step_finished` was never written. The value is read before the
+    runner is spawned now, and refused as the driver refuses anything: exit 1, by
+    name, with every runner step it opened closed (here: none opened)."""
+    repo = _repo(tmp_path)
+    rid = _run(repo)
+    spawned = repo / "spawned.txt"
+    profile = repo / ".sdlc" / "profile.yml"
+    marker = f'"{sys.executable}" -c "open(r\'{spawned}\', \'a\').write(\'x\')"'
+    profile.write_text(profile.read_text(encoding="utf-8").replace(
+        f"command: '{RUNNER_CMD}'", f"command: '{marker}'"), encoding="utf-8")
+    env = {**os.environ, E.TOOL_ENV: "Claude Code"}
+    done = subprocess.run(
+        [sys.executable, str(ROOT / "tools" / "sdlc" / "drive.py"), "--target", str(repo),
+         "--run", rid, "--limit", "1", "--spend", "writer"],
+        capture_output=True, text=True, encoding="utf-8", env=env, timeout=300)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert E.TOOL_ENV in done.stdout + done.stderr
+    assert "did not finish" not in done.stdout + done.stderr
+    assert not spawned.exists(), "refused before the runner was spawned"
+    events = E.read(repo, rid)
+    runner_started = [e for e in events if e["event"] == E.STEP_STARTED
+                      and e.get("actor") == "runner"]
+    assert len(runner_started) == len(_finished(repo, rid)) == 0
+    assert E.verify(repo, rid) == []
+
+    env[E.TOOL_ENV] = "claude-code"         # the control: the same walk, a good id
+    ok = subprocess.run(
+        [sys.executable, str(ROOT / "tools" / "sdlc" / "drive.py"), "--target", str(repo),
+         "--run", rid, "--limit", "1", "--spend", "writer"],
+        capture_output=True, text=True, encoding="utf-8", env=env, timeout=300)
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    assert spawned.exists()
+
+
+def test_advance_refuses_a_malformed_environment_tool_as_a_stage_error(
+        tmp_path, monkeypatch):
+    """Review I1: the one vocabulary the driver catches."""
+    repo = _repo(tmp_path)
+    rid = _run(repo)
+    R.deliver(repo, rid, "P0")
+    monkeypatch.setenv(E.TOOL_ENV, "Claude Code")
+    with pytest.raises(S.StageError, match=E.TOOL_ENV):
+        S.advance(repo, rid, "P1")
+
+
+def test_validate_refuses_a_malformed_runner_tool(tmp_path):
+    """Review M3: the pre-flight refuses what `runner_for` refuses."""
+    repo = _repo(tmp_path, "    tool: Claude Code\n")
+    done = subprocess.run(
+        [sys.executable, str(ROOT / "tools" / "sdlc" / "policy.py"), "--target", str(repo),
+         "--validate"], capture_output=True, text=True, encoding="utf-8", timeout=300)
+    assert done.returncode != 0, done.stdout + done.stderr
+    assert "tool" in done.stdout + done.stderr
+
+
+@pytest.mark.parametrize("value", ["9-", "x.", "a_", "claude-code-"])
+def test_a_tool_id_ends_with_a_letter_or_digit(value):
+    """Review M5: the pattern says what its message says."""
+    assert E.tool_problem(value) is not None
+    assert E.tool_problem("claude-code") is None and E.tool_problem("x") is None
+
+
 def test_report_usage_carries_the_tool(tmp_path):
     repo = _repo(tmp_path)
     rid = _run(repo)
@@ -158,10 +222,19 @@ def test_append_drops_a_none_tool(tmp_path):
 
 
 def test_a_trail_written_before_t733_still_verifies(tmp_path):
-    """A pre-T733 `step_finished` (no `tool`) and a new one in the same chain."""
+    """A pre-T733 `step_finished` (no `tool`) and a new one in the same chain. Review
+    M4: the old line is written by hand as the code before T733 wrote it (the
+    chain's own hash over its sorted JSON), not by the T733 `append`."""
     repo = _repo(tmp_path)
     rid = _run(repo)
-    E.append(repo, rid, E.STEP_FINISHED, "P0", actor="runner", runner="writer")
+    chain = E.read(repo, rid)
+    old_line = {"schema_version": E.SCHEMA_VERSION, "run_id": rid, "seq": len(chain) + 1,
+                "at": chain[-1]["at"], "event": E.STEP_FINISHED, "step": "P0",
+                "step_name": "intake", "actor": "runner", "runner": "writer",
+                "prev": chain[-1]["hash"]}
+    old_line["hash"] = E._hash(old_line)
+    with E.events_path(repo, rid).open("a", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(old_line, ensure_ascii=False, sort_keys=True) + "\n")
     E.append(repo, rid, E.STEP_FINISHED, "P0", actor="runner", runner="writer",
              tool="gemini")
     assert E.verify(repo, rid) == []
@@ -176,3 +249,17 @@ def test_the_csv_header_is_unchanged_and_ndjson_carries_the_tool(tmp_path):
 
     assert "tool" not in M.export_columns(E.STEP_FINISHED)
     assert M.export_columns(E.STEP_FINISHED)[-1] == "forced"
+    # Review M4: and the NDJSON export does carry it.
+    repo = _repo(tmp_path, "    tool: claude-code\n")
+    rid = _run(repo)
+    D.step(repo, rid, {}, run=_ok)
+    out = tmp_path / "export"
+    done = subprocess.run(
+        [sys.executable, str(ROOT / "tools" / "sdlc" / "metrics.py"), "--target", str(repo),
+         "--export", "ndjson", "--out", str(out)],
+        capture_output=True, text=True, encoding="utf-8", timeout=300)
+    assert done.returncode == 0, done.stdout + done.stderr
+    files = [f for f in out.rglob("*.ndjson") if E.STEP_FINISHED in f.parts]
+    rows = [json.loads(line) for f in files
+            for line in f.read_text(encoding="utf-8").splitlines()]
+    assert [r.get("tool") for r in rows] == ["claude-code"], files

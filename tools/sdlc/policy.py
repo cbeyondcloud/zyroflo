@@ -5481,6 +5481,11 @@ def _readers_refuse(target: Path) -> None:
     """
     components(target)
     top_vcs(target)
+    # T733, review M3: a runner's `tool` is refused here as `runner_for` refuses it.
+    from tools.sdlc import events
+    for runner in runners_declared(target):
+        if "tool" in runner and (problem := events.tool_problem(runner["tool"])):
+            raise ProfileError(f"runner {runner.get('name')!r} declares tool {problem}")
     from tools.sdlc import models       # lazy: models imports this module
     try:
         models.model_routing(target)

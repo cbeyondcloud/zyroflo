@@ -448,6 +448,15 @@ def _step_once(target: Path, run_id: str, supplied: dict[str, str],
                                else span_from(target, run_id)):
         return {**record, "stop": REFUSED, "why": "; ".join(unread)}
 
+    # T733, review I1: `SDLC_TOOL` is read by `stage.advance` AFTER the step
+    # ran; a malformed one is the caller's own error, so it is refused HERE,
+    # before anything is spawned or written, and the step is never left open.
+    from tools.sdlc import events as ev
+    try:
+        ev.driving_tool()
+    except ev.EventError as exc:
+        return {**record, "stop": REFUSED, "why": str(exc)}
+
     from tools.sdlc import models
 
     try:

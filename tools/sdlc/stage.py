@@ -1693,9 +1693,14 @@ def advance(target: Path, run_id: str, phase: str, note: str = "",
     the loop the lifecycle is built around impossible.
     """
     # T733: the driving tool's name is read, and a malformed one refused,
-    # BEFORE the run moves - the timing written after the move carries it.
+    # BEFORE the run moves - the timing written after the move carries it. As
+    # a StageError (review I1): the one refusal every caller of `advance`, the
+    # driver included, handles - an EventError escaped the driver.
     from tools.sdlc import events as ev
-    tool = ev.driving_tool()
+    try:
+        tool = ev.driving_tool()
+    except ev.EventError as exc:
+        raise StageError(str(exc)) from None
     # Item 112: one spelling. The note keeps saying WHAT was overridden; this
     # says THAT one was, as a field, so `metrics.py` reads the same shape here
     # as it does for a forced approval instead of matching a sentence.
