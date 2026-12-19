@@ -462,6 +462,8 @@ def _step_once(target: Path, run_id: str, supplied: dict[str, str],
                        f"routed to it, so nobody is declared to run it - the "
                        f"driver is not a whoever"}
     record["runner"] = routed["name"]
+    if routed.get("tool"):          # T733: as the runner declares it
+        record["tool"] = routed["tool"]
     if routed.get("model"):
         record["model"] = routed["model"]
     # **Item 149.** The resolved runner NAME was the whole record, and a runner
@@ -673,7 +675,8 @@ def _finished(target: Path, run_id: str, found: dict) -> None:
                   tokens=tokens, cost=events.cost_from(tokens, table),
                   exit_code=found.get("exit_code"),
                   outcome=found.get("stop") or "advanced",
-                  artifacts={k: v for k, v in pinned.items() if k in produced})
+                  artifacts={k: v for k, v in pinned.items() if k in produced},
+                  tool=found.get("tool"))
 
 
 def step(target: Path, run_id: str, supplied: dict[str, str],

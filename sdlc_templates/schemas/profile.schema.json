@@ -406,6 +406,9 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "tool": {
+            "type": "string"
           }
         },
         "required": [

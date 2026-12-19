@@ -1692,6 +1692,10 @@ def advance(target: Path, run_id: str, phase: str, note: str = "",
     not passed the gate ahead of it, and demanding one to go back would make
     the loop the lifecycle is built around impossible.
     """
+    # T733: the driving tool's name is read, and a malformed one refused,
+    # BEFORE the run moves - the timing written after the move carries it.
+    from tools.sdlc import events as ev
+    tool = ev.driving_tool()
     # Item 112: one spelling. The note keeps saying WHAT was overridden; this
     # says THAT one was, as a field, so `metrics.py` reads the same shape here
     # as it does for a forced approval instead of matching a sentence.
@@ -1833,12 +1837,12 @@ def advance(target: Path, run_id: str, phase: str, note: str = "",
     moved = ledger.advance(target, run_id, phase=phase, note=note,
                            forced=overridden)
     if leaving != phase:
-        _time_driving_tool_step(target, run_id, leaving, phase, forward)
+        _time_driving_tool_step(target, run_id, leaving, phase, forward, tool)
     return moved
 
 
 def _time_driving_tool_step(target: Path, run_id: str, leaving: str, entering: str,
-                            forward: bool) -> None:
+                            forward: bool, tool: str | None = None) -> None:
     """T462: timing for a step the DRIVING TOOL runs in-session.
 
     `drive` writes `step_started`/`step_finished` around every step it spawns;
@@ -1871,7 +1875,7 @@ def _time_driving_tool_step(target: Path, run_id: str, leaving: str, entering: s
                   tokens={"source": "unavailable",
                           "reason": "the driving tool reported no usage for this step"},
                   cost={"source": "unpriced", "reason": "no token counts to price"},
-                  outcome="advanced" if forward else "looped-back")
+                  outcome="advanced" if forward else "looped-back", tool=tool)
     open_step(target, run_id, entering)
 
 
@@ -2903,6 +2907,7 @@ def main(argv: list[str] | None = None) -> int:
             # missing run by name, and a genuinely archived one still loads.
             ledger.load(target, args.run)
             from tools.sdlc import events
+            tool = events.driving_tool()    # T733: refused before anything is written
             tokens = {"source": "self-reported", "calls": None,
                       "input": counts.get("input"), "output": counts.get("output"),
                       "cached": counts.get("cached")}
@@ -2913,7 +2918,7 @@ def main(argv: list[str] | None = None) -> int:
                           ended_at=at, actor="driving-tool", tokens=tokens,
                           cost={"source": "unpriced",
                                 "reason": "self-reported by the driving tool"},
-                          outcome="self-reported")
+                          outcome="self-reported", tool=tool)
             print(f"recorded {args.phase} usage for run {args.run} (self-reported)")
             return 0
         # A modifier, not a subcommand: reached only when --diagram was absent.

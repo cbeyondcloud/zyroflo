@@ -94,6 +94,7 @@
             "outcome",
             "artifacts",
             "forced",
+            "tool",
             "ext"
           ]
         }
@@ -392,6 +393,10 @@
     "tokens": {
       "description": "See tools/sdlc/events.py \u2014 the key `tokens` is documented there.",
       "type": "object"
+    },
+    "tool": {
+      "description": "See tools/sdlc/events.py \u2014 the key `tool` is documented there.",
+      "type": "string"
     },
     "waited_ms": {
       "description": "See tools/sdlc/events.py \u2014 the key `waited_ms` is documented there.",

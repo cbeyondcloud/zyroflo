@@ -1287,7 +1287,9 @@ def _one_component(target: Path, lines: list[str]) -> list[dict]:
 #: `capabilities` is required because it is DECLARED, never inferred — the
 #: harness cannot tell a command with a model in it from one without (item
 #: 29's recorded rule, and the reason `runner_tier` works the same way).
-RUNNER_KEYS = ("name", "command", "capabilities", "phases", "note")
+#: `tool` (T733) is the AI coding tool the runner drives, recorded on its
+#: steps' `step_finished`; optional, declared, never inferred from the command.
+RUNNER_KEYS = ("name", "command", "capabilities", "phases", "note", "tool")
 
 RUNNER_CAPABILITIES = ("chat", "tools")
 
@@ -1436,6 +1438,12 @@ def runner_for(target: Path, phase: str) -> dict | None:
             f"{phase} must ACT - its artifacts cannot be produced by writing "
             f"prose alone - and {name!r} declares `chat`: it writes, it cannot "
             f"act. Route a tool-capable runner, or leave the phase unmapped")
+    if "tool" in runner:
+        # T733: the events module owns the shape; imported lazily, inside
+        # tools.sdlc, as the conformance branch below is.
+        from tools.sdlc import events
+        if problem := events.tool_problem(runner["tool"]):
+            raise RunnerError(f"runner {name!r} declares tool {problem}")
     scope = runner.get("phases") or []
     if scope and phase not in scope:
         raise RunnerError(
