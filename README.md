@@ -326,7 +326,7 @@ Every run also keeps `.sdlc/runs/<run-id>/events.jsonl`, committed with the run 
 | Event | Written when | What it records |
 |---|---|---|
 | `run_opened` | a run is opened | kind, plus `project`, `owner` and `criticality` from `sdlc-project.toml` |
-| `step_started` / `step_finished` | a step is entered and left, by `sdlc drive` or by the driving tool moving the run on | attempt, start, end and duration, actor (`runner`, `model-endpoint` or `driving-tool`), runner, provider/model, tokens, cost, exit code, outcome, digests of the artifacts the step produced |
+| `step_started` / `step_finished` | a step is entered and left, by `sdlc drive` or by the driving tool moving the run on | attempt, start, end and duration, actor (`runner`, `model-endpoint` or `driving-tool`), runner, provider/model, the AI tool when declared (a runner's `tool:`, or `SDLC_TOOL` for the driving tool), tokens, cost, exit code, outcome, digests of the artifacts the step produced |
 | `gate_waiting` / `gate_decided` | a run stops at a hard gate it has not passed (it is marked `awaiting_approval`) / a person records a verdict | gate and whether it is hard; verdict, approver, the hash of the ledger entry, and the human wait time in ms |
 | `loop_back` | a run moves back to an earlier step | from, to |
 | `run_closed` | a run is closed or rejected | final status |

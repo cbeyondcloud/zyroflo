@@ -56,7 +56,7 @@ FIELDS = {
     STEP_STARTED: ("attempt", "actor"),
     STEP_FINISHED: ("attempt", "started_at", "ended_at", "duration_ms", "actor",
                     "runner", "provider", "model", "protocol", "tokens", "cost",
-                    "exit_code", "outcome", "artifacts", "forced"),
+                    "exit_code", "outcome", "artifacts", "forced", "tool"),
     GATE_WAITING: ("gate", "hard"),
     GATE_DECIDED: ("gate", "decision", "approver", "ledger_hash", "waited_ms",
                    "forced"),
@@ -85,9 +85,48 @@ FIELD_TYPES = {
     "gate": "string", "hard": ["boolean", "null"], "decision": "string",
     "approver": "string", "ledger_hash": "string",
     "waited_ms": ["integer", "null"], "from": "string", "to": "string",
-    "status": "string",
+    "status": "string", "tool": "string",
     "ext": "object",
 }
+
+# ── T733: which AI tool made the change ─────────────────────────────────────
+#
+# `step_finished` may name the AI coding tool that ran the step: an id such as
+# `claude-code` or `codex`, DECLARED, never inferred - a runner's `tool:` in
+# `runners:` (`policy.runner_for` checks it), and for a step the driving tool
+# runs, `SDLC_TOOL` in the environment it runs the harness with. Written only
+# when known: an event without it is byte-for-byte what it was before, so a
+# trail written earlier verifies unchanged and a reader that does not know the
+# field never sees it from a repository that declares no tool.
+
+#: The environment variable a driving tool names itself in.
+TOOL_ENV = "SDLC_TOOL"
+#: A tool's id: lowercase letters, digits, `.`, `_`, `-`, starting and ending
+#: with a letter or digit; at most 64.
+TOOL_NAME = re.compile(r"[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?")
+
+
+def tool_problem(value: object) -> str | None:
+    """Why `value` is not a tool id, or None when it is one."""
+    if isinstance(value, str) and TOOL_NAME.fullmatch(value):
+        return None
+    return (f"{value!r} is not a tool id - lowercase letters, digits, '.', '_' and "
+            f"'-', starting and ending with a letter or digit, at most 64 (e.g. "
+            f"claude-code)")
+
+
+def driving_tool(env: dict | None = None) -> str | None:
+    """The tool `SDLC_TOOL` names, or None when it is unset or empty. A value
+    that is not a tool id is refused by name (EventError), so a caller asks
+    BEFORE it writes anything."""
+    import os
+
+    value = (os.environ if env is None else env).get(TOOL_ENV, "").strip()
+    if not value:
+        return None
+    if problem := tool_problem(value):
+        raise EventError(f"{TOOL_ENV}: {problem}")
+    return value
 
 
 class EventError(RuntimeError):
@@ -389,6 +428,11 @@ def append(target: Path, run_id: str, event: str, phase: str = "",
     if extra := [k for k in fields if k not in FIELDS[event]]:
         raise EventError(f"{event} does not carry {', '.join(sorted(extra))} - "
                          f"its fields are {', '.join(FIELDS[event]) or 'the common ones'}")
+    if "tool" in fields:            # T733: absent when unknown, an id when known
+        if fields["tool"] is None:
+            del fields["tool"]
+        elif problem := tool_problem(fields["tool"]):
+            raise EventError(f"{event} tool: {problem}")
     resolved = _resolve_ext(event, run_id, ext)  # validated before anything is written
     if resolved is not None:
         fields["ext"] = resolved

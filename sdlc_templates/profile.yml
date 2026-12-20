@@ -82,13 +82,17 @@ phases: [intake, requirements, design, implementation, test, review, triage, clo
 # at phase entry. `phases` is an optional self-scope: routing the runner
 # anywhere else is refused. The org may pin the allowed set in policy.yml's
 # `allowed_runners`. The resolved runner name is recorded in the run's history
-# at each phase transition.
+# at each phase transition. `tool` (optional) names the AI coding tool the
+# runner drives, as an id (e.g. claude-code): its steps' `step_finished`
+# records it. A step the driving tool runs itself records the tool named in
+# SDLC_TOOL in its environment; nothing is recorded when neither is set.
 #
 # runners:
 #   - name: hermes
 #     command: "hermes exec --headless"
 #     capabilities: tools
 #     phases: [implementation]
+#     tool: hermes
 #     note: "internal build agent, platform team"
 #   - name: design-llm
 #     command: "<the http_runner.py command your AGENTS.md teaches>"

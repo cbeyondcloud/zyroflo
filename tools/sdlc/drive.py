@@ -448,6 +448,15 @@ def _step_once(target: Path, run_id: str, supplied: dict[str, str],
                                else span_from(target, run_id)):
         return {**record, "stop": REFUSED, "why": "; ".join(unread)}
 
+    # T733, review I1: `SDLC_TOOL` is read by `stage.advance` AFTER the step
+    # ran; a malformed one is the caller's own error, so it is refused HERE,
+    # before anything is spawned or written, and the step is never left open.
+    from tools.sdlc import events as ev
+    try:
+        ev.driving_tool()
+    except ev.EventError as exc:
+        return {**record, "stop": REFUSED, "why": str(exc)}
+
     from tools.sdlc import models
 
     try:
@@ -462,6 +471,8 @@ def _step_once(target: Path, run_id: str, supplied: dict[str, str],
                        f"routed to it, so nobody is declared to run it - the "
                        f"driver is not a whoever"}
     record["runner"] = routed["name"]
+    if routed.get("tool"):          # T733: as the runner declares it
+        record["tool"] = routed["tool"]
     if routed.get("model"):
         record["model"] = routed["model"]
     # **Item 149.** The resolved runner NAME was the whole record, and a runner
@@ -673,7 +684,8 @@ def _finished(target: Path, run_id: str, found: dict) -> None:
                   tokens=tokens, cost=events.cost_from(tokens, table),
                   exit_code=found.get("exit_code"),
                   outcome=found.get("stop") or "advanced",
-                  artifacts={k: v for k, v in pinned.items() if k in produced})
+                  artifacts={k: v for k, v in pinned.items() if k in produced},
+                  tool=found.get("tool"))
 
 
 def step(target: Path, run_id: str, supplied: dict[str, str],

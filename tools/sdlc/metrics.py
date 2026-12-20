@@ -886,10 +886,19 @@ _TOKEN_COLS = ("source", "reason", "calls", "input", "output", "cached", "total"
 _COST_COLS = ("source", "reason", "amount", "currency")
 
 
+#: Event fields the CSV export leaves out (T733): its header is a warehouse's
+#: `COPY` target, which takes columns by position, so a new column breaks every
+#: loader that has not added it. The NDJSON export and the store's
+#: `events.payload` carry them.
+NOT_IN_CSV = ("tool",)
+
+
 def export_columns(event: str) -> list[str]:
     from tools.sdlc import events as ev
     cols: list[str] = []
     for f in (*ev.COMMON, *ev.FIELDS[event]):
+        if f in NOT_IN_CSV:
+            continue
         if f == "tokens":
             cols += [f"tokens_{c}" for c in _TOKEN_COLS]
         elif f == "cost":
